@@ -24,6 +24,7 @@ type Meta struct {
 	FailurePhase               string
 	RemoteCompletion           string
 	ShellStateMode             string // empty means unknown (legacy record), not no-state
+	Interpreter                string // empty means unknown
 	AcceptedHostKeyAlgorithm   string
 	AcceptedHostKeyFingerprint string
 	Bytes, Lines               int64
@@ -97,6 +98,9 @@ func StatusLine(m Meta) string {
 	}
 	if m.ShellStateMode != "" {
 		fmt.Fprintf(&b, " shell-state=%s", m.ShellStateMode)
+	}
+	if m.Interpreter != "" {
+		fmt.Fprintf(&b, " interpreter=%s", m.Interpreter)
 	}
 	fmt.Fprintf(&b, " lines=%d bytes=%s time=%s", m.Lines, HumanBytes(m.Bytes), HumanDuration(m.DurationMs))
 	if m.Truncated {

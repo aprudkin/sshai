@@ -25,7 +25,7 @@ func powerShellRecipe(t *testing.T) string {
 	if len(section) != 2 {
 		t.Fatal("missing PowerShell recipe section")
 	}
-	match := regexp.MustCompile("(?s)```bash\\nsshai run --body-file - windows01 <<'POWERSHELL'\\n(.*?)\\nPOWERSHELL\\n```").FindStringSubmatch(section[1])
+	match := regexp.MustCompile("(?s)```bash\\nsshai run --no-shell-state --powershell-host windows-powershell --body-file - windows01 <<'POWERSHELL'\\n(.*?)\\nPOWERSHELL\\n```").FindStringSubmatch(section[1])
 	if len(match) != 2 {
 		t.Fatal("missing quoted stdin recipe")
 	}

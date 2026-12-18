@@ -72,7 +72,7 @@ func TestWindowsRemoteBudget(t *testing.T) {
 					deps.Follow = newFollowEmitter(&errOut, "windows01", "marker", "sentinel")
 					rc, outcomes = runInvocationFollow(deps, opts, mode, &out, &errOut, time.Second)
 				} else {
-					rc, outcomes = runInvocation(deps, opts, mode, &out, &errOut)
+					rc, outcomes = runInvocation(deps, opts, 1, mode, &out, &errOut)
 				}
 				if rc != tc.wantRC || len(outcomes) != 1 || len(tr.kinds) != len(tc.steps) {
 					t.Fatalf("rc=%d calls=%v outcomes=%v stderr=%s", rc, tr.kinds, outcomes, &errOut)
@@ -217,7 +217,7 @@ func TestFanoutTimeoutsAreIndependent(t *testing.T) {
 	rc, outcomes := runInvocation(Deps{Tr: tr, Store: store}, []Opts{
 		{Host: "short", Ctx: "test", Command: "true", Timeout: 100 * time.Millisecond},
 		{Host: "long", Ctx: "test", Command: "true", Timeout: 300 * time.Millisecond},
-	}, resultModeOptions{format: "json"}, &out, &errOut)
+	}, 2, resultModeOptions{format: "json"}, &out, &errOut)
 	if rc != exitTransport || len(outcomes) != 2 || outcomes[0].Kind() != runOutcomeTransportFailure || outcomes[1].Kind() != runOutcomeSuccess {
 		t.Fatalf("one host affected another: rc=%d outcomes=%+v stderr=%s", rc, outcomes, &errOut)
 	}

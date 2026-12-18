@@ -4,12 +4,17 @@
 **Inventory date:** 2026-08-12
 **Legacy retirement:** [aimem#734](https://github.com/aprudkin/aimem/issues/734)
 
-> **Current capability note (2026-08-25, aimem#926):** source and the installed `sshai` artifact agree
-> on `--powershell-host pwsh|windows-powershell`: PowerShell 7 remains the default, while
-> `windows-powershell` selects Windows PowerShell 5.1. Hermetic local transport tests cover both
-> selectors; live Windows PowerShell 5.1 parity has not yet been recorded. The dated inventory and
-> evidence below therefore remain historical rather than proof of the new host selection on a fleet
-> target.
+> **Current workflow (supersedes the historical defaults below):** use `sshai` for authorized
+> non-interactive diagnostics that benefit from bounded evidence or retained snapshots, not as the
+> default for all SSH commands. For upgraded automation, keep `--result-format=json` for v1 or
+> opt into `json-v2` for one outcome per target. Use `sshai verify <id>` to check retained evidence
+> and `sshai gc --dry-run` before pruning. Remote state remains on by default for compatibility;
+> `--no-shell-state` opts out on Linux and Windows. macOS detected as Darwin uses the same Bash/POSIX
+> path; the Unix host fact is stored as `OS=linux`. Choosing PowerShell explicitly does not change
+> automatic selection. See the [current user guide](../README.md) for flags and limits.
+> The historical Windows evidence below is for PowerShell 7, not live proof of 5.1 parity.
+
+## Historical inventory and evidence (August 2026)
 
 This inventory separates command execution that `sshai` can own from surrounding server work that
 must keep an explicit fallback. It is based on current project behavior plus existing Windows

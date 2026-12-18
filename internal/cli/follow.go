@@ -27,6 +27,7 @@ type followEmitter struct {
 	mu                                       sync.Mutex
 	w                                        io.Writer
 	host, marker, sentinel                   string
+	resultV2                                 bool // set before starting the invocation
 	seq                                      int
 	startedAt                                time.Time
 	started, stopped, announced, partialLine bool
@@ -396,28 +397,8 @@ type followOutcome struct {
 	Kind string `json:"kind"`
 }
 
-func followOutcomeKindName(k runOutcomeKind) string {
-	switch k {
-	case runOutcomeSuccess:
-		return "success"
-	case runOutcomeRemoteNonZero:
-		return "remote_nonzero"
-	case runOutcomeLocalFailure:
-		return "local_failure"
-	case runOutcomeTransportFailure:
-		return "transport_failure"
-	case runOutcomeSetupFailure:
-		return "setup_failure"
-	case runOutcomePolicyDenied:
-		return "policy_denied"
-	case runOutcomeInternalFailure:
-		return "internal_failure"
-	default:
-		return "invalid"
-	}
-}
 func makeFollowOutcome(root, host string, o RunOutcome) followOutcome {
-	r := followOutcome{ResultEntry: artifact.ResultEntry{Host: host, Exit: o.ExitCode()}, Kind: followOutcomeKindName(o.Kind())}
+	r := followOutcome{ResultEntry: artifact.ResultEntry{Host: host, Exit: o.ExitCode()}, Kind: o.Kind().name()}
 	if m, ok := o.Meta(); ok {
 		r.ResultEntry = artifact.ResultEntryForMeta(root, m)
 	}
@@ -454,9 +435,23 @@ func (f *followEmitter) completed(root string, outcome RunOutcome, processExit i
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.emitDelayedSuppressionLocked()
-	summary, _ := summarizeRunOutcomes([]RunOutcome{outcome})
-	diagnostics = truncateUTF8(diagnostics, 4096)
-	f.event("completed", map[string]any{"outcome": makeFollowOutcome(root, f.host, outcome), "summary": summary, "process_exit": processExit, "diagnostics": diagnostics})
+	fields := map[string]any{"process_exit": processExit, "diagnostics": truncateUTF8(diagnostics, 4096)}
+	if f.resultV2 {
+		entry := makeResultEntryV2(root, f.host, outcome)
+		summary := artifact.SummaryV2{Summary: artifact.Summary{Hosts: 1}}
+		addV2RunOutcome(&summary, outcome)
+		fields["outcome"] = struct {
+			artifact.ResultEntryV2
+			Kind string `json:"kind"`
+		}{entry, entry.Status}
+		fields["summary"] = summary
+	} else {
+		summary := artifact.Summary{Hosts: 1}
+		addRunOutcome(&summary, outcome)
+		fields["outcome"] = makeFollowOutcome(root, f.host, outcome)
+		fields["summary"] = summary
+	}
+	f.event("completed", fields)
 	close(f.writerStop)
 	f.mu.Unlock()
 	<-f.eventDone

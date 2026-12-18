@@ -7,25 +7,23 @@ import (
 	"strings"
 )
 
-// helpOrder lists every sshai subcommand in the exact order the default
-// screen prints them — main.go's dispatch inventory (run, q, diff, log,
-// hosts, gc) plus help itself, so the R5 progressive-disclosure surface
-// (design doc) never drifts from what cmd/sshai/main.go actually wires.
-var helpOrder = []string{"run", "local", "q", "diff", "log", "hosts", "gc", "help"}
+// helpOrder follows the command inventory in cmd/sshai/main.go.
+var helpOrder = []string{"run", "local", "verify", "q", "diff", "log", "hosts", "gc", "help"}
 
 // helpSummary is the one-line-each inventory `sshai help` prints with no
 // argument. Kept short and hand-written (not reflected off flag.FlagSet)
 // so the whole screen stays comfortably under the brief's 400-estimated-
 // token budget (see TestHelpDefaultListsEverySubcommandUnderTokenBudget).
 var helpSummary = map[string]string{
-	"run":   "run [flags] <host...> -- <command>      execute a command on one or more hosts (fan-out)",
-	"local": "local [flags] --shell S -- <command>     execute through an explicit local bash or pwsh",
-	"q":     "q [--budget N] <id> -- <tool> <args...>  run a local tool over a stored artifact",
-	"diff":  "diff [--budget N] <id1> <id2>            unified diff between two artifacts",
-	"log":   "log [--host H] [--since T] [--grep P]    search the run-log",
-	"hosts": "hosts                                    list known host aliases, detected OS, readonly flag",
-	"gc":    "gc                                       prune artifacts per retention policy",
-	"help":  "help [command]                           this screen, or the full reference for one command",
+	"run":    "run [flags] <host...> -- <command>      run a diagnostic over SSH and save evidence",
+	"local":  "local [flags] --shell S -- <command>     execute through an explicit local bash or pwsh",
+	"verify": "verify <id> [--host H] [--json]          check artifact integrity and command outcome",
+	"q":      "q [--budget N] <id> -- <tool> <args...>  run a local tool over a stored artifact",
+	"diff":   "diff [--budget N] <id1> <id2>            unified diff between two artifacts",
+	"log":    "log [--host H] [--since T] [--grep P]    search the run-log",
+	"hosts":  "hosts                                    list known host aliases, detected OS, readonly flag",
+	"gc":     "gc [--dry-run]                           prune artifacts per retention policy, or preview",
+	"help":   "help [command]                           this screen, or the full reference for one command",
 }
 
 // helpDetail is `sshai help <command>`'s full flag reference — the flags
@@ -41,13 +39,16 @@ var helpDetail = map[string]string{
 sshai run [flags] --body-file <file|-> <host...>
 
 Put all sshai options before the first host; at least one host is required.
+Use unique configured SSH aliases matching [A-Za-z0-9._-]+, not starting
+with "-" and not equal to "." or "..".
 For example: sshai run --body-file check.ps1 windows01
 Not:         sshai run windows01 --body-file check.ps1
-In the inline form, everything after the host/command separator -- is command
-text, not sshai options. Misplaced known options are rejected, not reordered.
+Use either --body-file or the -- <command> form, not both. In the inline form,
+everything after the separator -- is command text, not sshai options.
 
-Execute <command> on one or more hosts over SSH. Multiple hosts fan out
-concurrently; results print in host (argv) order, followed by one
+Use run for authorized non-interactive diagnostics that need bounded or
+retained evidence, not as the default SSH command. Fan-out is limited by
+--parallel; human results print in host (argv) order, followed by one
 aggregate line ("hosts=N ok=X failed=Y transport-errors=Z", with
 "setup-errors=N" only when applicable). The command
 body is never placed in ssh/scp argv: use "-- <words>" for a short inline
@@ -59,8 +60,11 @@ containing them. stdin/body-file keeps body text out of argv, not out of staged
 scripts or captured output/artifacts. sshai does not redact user-command output.
 Secret input requires a separately authorized, purpose-built workflow,
 not an implicit raw-SSH or archived-helper fallback.
+On hosts marked readonly, command text is screened by a heuristic allowlist.
+This is not a shell parser, a sandbox, or proof that an allowed command
+cannot change remote state. Use remote permissions to enforce access.
 
-Output is a compact passport, not raw output: a status line carrying
+Saved results use a compact passport, not raw output: a status line carrying
 exactly one of exit=N, setup-error=windows-shell, or transport-error=R, then "file=<path>" pointing
 at the captured result on disk, then either the full captured body (when
 it fits the budget) or a suffix of its last 3 lines ("tail3:"). The body
@@ -102,14 +106,16 @@ Flags:
                       explicitly require "pwsh" (PowerShell 7) or
                       "windows-powershell" (Windows PowerShell 5.1).
                       When omitted, prefer PowerShell 7 and fall back to 5.1
-                      if unavailable. Linux fan-out hosts are unaffected
-  --no-shell-state    remote Windows only (PowerShell 7 or 5.1): skip cwd/env
-                      replay and capture, including baseline reads/writes.
-                      Leave existing snapshots unchanged, even on failure.
-                      Bash/POSIX and local reject it before body execution;
-                      discovery may precede rejection. Mixed fan-out may
-                      still execute supported Windows targets. No stateful
-                      fallback, config selector, or implicit project cwd
+                      if unavailable. An explicit selection does not change
+                      later automatic selection or affect Linux hosts
+  --no-shell-state    on Linux (Bash or POSIX) and Windows (PowerShell 7 or 5.1),
+                      skip cwd/env replay and capture, including baseline
+                      reads/writes. Leave existing snapshots unchanged,
+                      even on failure. macOS detected as Darwin uses the same
+                      Bash/POSIX path: the Unix host fact is stored as OS=linux.
+                      Not accepted by sshai local
+  --parallel N        maximum simultaneous hosts in this invocation (default 5,
+                      minimum 1). Queuing does not consume a host's --timeout
   --accept-new-host-key HOST
                       only after direct user authorization for this exact
                       alias: add a previously unknown key for HOST, while
@@ -119,12 +125,12 @@ Flags:
   --proxy-jump none   disable the configured ProxyJump for this invocation
                       only. ssh_config is not modified; omitting the flag
                       preserves the configured route
-  --delta             print a diff against the previous run of the same
-                      (host, ctx, command) key instead of this run's own
-                      output; the new run is still stored in full either
-                      way, so history is never lost to delta mode.
-                      No-state runs select only confirmed no-state history;
-                      stateful runs keep legacy history, excluding no-state
+  --delta             compare only successful, complete, retained text snapshots
+                      with the same host, context, command body, known interpreter
+                      and known shell-state mode. Legacy history may be ineligible.
+                      Without a comparable baseline show this run's own result.
+                      The new artifact is stored either way. Large differing
+                      snapshots get a limit notice instead of a unified diff
   --budget N          output budget in tokens (~bytes/4); default from
                       config (factory default 500).
                       Fan-out divides this across hosts, floored at
@@ -143,18 +149,23 @@ Flags:
   --ctx NAME          named state context: cwd and env persist per
                       (host, ctx) between calls; default $SSHAI_CTX or
                       "default"
-  --result-format FORMAT  output format: "human" (default) or "json".
-                          "json" emits one versioned (schema_version=v1)
-                          machine-readable envelope on stdout — run id,
-                          host, exit, artifact path, byte/line counts,
-                          duration, sha256, optional safe transport
-                          diagnostic, and optional explicitly accepted host
-                          key algorithm/fingerprint — with no human
-                          tail/preview text. Default "human" is unchanged.
-  --result-out FILE       only with --result-format=json: atomically replace
-                          FILE with one private envelope (mode 0600).
-                          Existing regular files are replaced; symlinks and
-                          other non-regular paths are refused.
+  --result-format FORMAT  "human" (default), "json" (unchanged schema_version=v1),
+                          or "json-v2" (schema_version=v2). JSON uses one stdout
+                          envelope without human previews. V1 runs describes saved
+                          artifacts; unsaved outcomes are not rows. V2 has a
+                          batch_id, summary and one runs entry per target in input
+                          order, even without an artifact. V2 status is success,
+                          remote_nonzero, transport_failure, setup_failure,
+                          policy_denied or internal_failure. exit is the actual
+                          command exit or null; interpreter is bash, a POSIX
+                          selector, pwsh, windows-powershell, or "" when unknown.
+                          Saved results include artifact details; check status
+                          before treating a saved artifact as a successful run
+  --result-out FILE       with json or json-v2: atomically publish the stdout
+                          envelope to a private file (mode 0600). Existing
+                          regular files are replaced; symlinks and other
+                          non-regular paths are refused. Failed side-file
+                          publication leaves stdout available and exits 96
   --follow                for exactly one host, write ephemeral live JSONL v1
                           events to stderr. Output is combined UTF-8, capped at
                           64 KiB/256 lines and 4 KiB per raw data payload, with
@@ -165,14 +176,19 @@ Flags:
                           default 10, minimum 1, requires --follow
 
 
-Shell state is enabled by default. The wrapper captures environment values
-independently of what the body prints or queries. A fresh --ctx separates replay
-state; it is not a capture opt-out. --no-shell-state prevents capture/replay,
-but the child still inherits the OS/session environment and can read it.
-Set required cwd explicitly in the body. This is not environment isolation,
-secret delivery, output redaction, or diskless execution: bounded artifacts,
-JSON v1, history, q, discovery/facts, staging and transport/control sockets remain.
-Artifact gc does not purge history, state/baseline, staged files or transport state.
+Shell state is enabled by default for compatibility. If a saved cwd cannot be
+restored, the remote wrapper reports the failure and exits 1 before running
+the body, leaving the previous snapshot unchanged. Restore the directory or
+choose a fresh context. If capture of new state fails after the command runs,
+the wrapper reports it and retains the old snapshot and the command exit.
+A fresh --ctx separates replay state; it is not a capture opt-out.
+--no-shell-state prevents capture/replay, but the child still inherits the
+OS/session environment and can read it. Set required cwd explicitly in the body.
+This is not environment isolation, secret delivery, output redaction, or
+diskless execution: artifacts, history, discovery/facts and staging remain.
+Each PowerShell run uses a unique staged script that attempts to remove itself
+on exit. A script that never starts, cannot be parsed, or is forcibly stopped
+may leave files behind. Local gc does not clean remote files.
 Results/metadata add shell_state_mode=none|stateful (JSON string); passports/log
 use shell-state=none|stateful. Old records without mode evidence remain unknown.
 On pre-dispatch failures mode is the selected contract, not proof the body ran.
@@ -195,8 +211,9 @@ not establish the remote outcome or guarantee cancellation.
 heartbeat frequency: heartbeats show elapsed time, not application progress.
 Live previews are non-authoritative; assess the final result and retained artifact.
 
-sshai's own process exit mirrors the remote command's exit code.
-Reserved: 96 usage error, 97 policy denied (host marked readonly,
+A single ordinary command result mirrors the remote command's exit code.
+Fan-out uses a batch exit, not the exit of every host; inspect each result.
+Reserved: 96 usage or internal error, 97 policy denied (host marked readonly,
 command not on the allowlist), 98 transport error (delivery or observation
 failed; execution may have occurred), 99 Windows shell setup error (SSH
 connected but neither supported PowerShell setup form worked). A genuine remote
@@ -235,7 +252,8 @@ Flags:
   --shell SHELL       required: "bash" or "pwsh"
   --body-file FILE    read body from FILE ("-" for stdin) instead of the
                       "-- command" form; use this for multiline bodies that must stay out of argv
-  --delta             diff against the previous matching local shell/context/body
+  --delta             compare successful, complete, retained text snapshots
+                      with matching shell, state mode, context, and body
   --budget N          passport output budget in tokens (~bytes/4); default from config
   --timeout N         interpreter and output-drain timeout in seconds;
                       default from config; child exit alone does not end capture
@@ -258,20 +276,42 @@ stream cap and marks truncated=1; truncated=false does not prove complete
 capture on a failed run. Pipe cleanup allows up to 100ms extra plus scheduling.
 Remote-only flags, --no-shell-state and --follow are rejected.
 `,
+	"verify": `sshai verify <id> [--host HOST] [--json]
+
+Check a retained artifact offline in the existing local store. --host
+requires an exact match to the recorded alias. Check metadata, a regular
+file, byte count and SHA-256; also report truncation and the recorded
+command outcome. It does not connect, rerun the command, or print captured
+output. This is a local consistency check, not a signature or proof
+against changes to both the index and file.
+
+Flags:
+  --host HOST   require the recorded alias to equal HOST
+  --json        emit a JSON v1 receipt with valid, command_succeeded,
+                checks, issues and receipt (null if unavailable).
+                Check values are pass, fail or skipped
+
+valid describes integrity and the optional host match. command_succeeded
+means recorded exit 0 with no recorded execution errors; it does not
+imply integrity or complete capture. Exit 0 requires both and no truncation.
+Exit 1 is failed or unavailable verification; exit 96 is incorrect usage.
+
+Example: sshai verify a123 --host web01 --json
+`,
 	"q": `sshai q [--budget N] <id> -- <tool> <args...>
 
 Run a local tool against a stored artifact without pulling its raw bytes
 back into context. The artifact is not sent on stdin. q invokes:
   <tool> <args...> <artifact-path>
 so the artifact path is always the final argv element. stdout and stderr
-are each budget-trimmed independently. The tool's own exit code is mirrored,
-except when the tool cannot be found on PATH, or dies from a signal
-(negative exit code) — both fall back to exit 96 (usage), since neither
-is a real exit status to mirror.
+are each drained and budget-trimmed independently. q limits returned output,
+not tool permissions or execution time. Use only a trusted local tool.
+The tool's exit is mirrored; failure to start or termination by a signal
+exits 96 instead.
 
 Flags:
-  --budget N   output budget in tokens (~bytes/4); default 500 —
-               independent of ` + "`run`" + `'s own --budget/config default
+  --budget N   output budget in tokens (~bytes/4); 1 to 262144, default 500,
+               independent of run's config. Invalid budgets exit 96
 
 Example (Python consumes the final argv path):
   sshai q a17 -- python3 -c 'import sys; print(open(sys.argv[-1]).readline())'
@@ -283,15 +323,17 @@ artifacts — works across hosts and across runs. Identical artifacts
 print "no difference" instead of an empty diff. Explicit IDs may cross shell-state
 modes; different or unknown modes are identified even when output is identical.
 Missing mode information in legacy records is unknown, never proof of no-state.
+This compares retained bytes; use verify before relying on completeness.
+Identical artifacts can be recognized above the unified diff limits. For
+differing artifacts, the unified diff is limited to 1 MiB and 2000 lines per
+artifact. If over either limit, diff exits 96; inspect a portion with q,
+for example sshai q a12 -- head -c 4096.
 
 Flags:
-  --budget N   output budget in tokens (~bytes/4); default 500
+  --budget N   output budget in tokens (~bytes/4); 1 to 262144, default 500.
+               Invalid budgets exit 96
 
-Exit code is 0 in both cases — whether or not the artifacts differ, not
-just when they don't. This is a query tool for an agent to read text
-from, not diff(1): a caller expecting diff(1)'s conventional exit 1 on a
-non-empty diff will not get it; the distinction is already visible in
-the printed text itself.
+A completed comparison exits 0 whether or not the artifacts differ.
 
 Example: sshai diff a12 a17
 `,
@@ -325,25 +367,28 @@ against that host if any, else config.toml's [hosts.X].os, else shown
 as "-" — hosts never probes a host on demand, it only reports what is
 already known.
 `,
-	"gc": `sshai gc
+	"gc": `sshai gc [--dry-run]
 
-Prune stored artifacts past config.toml's retention policy: rows older
-than retention_days, then (whatever remains) the oldest artifacts by
-size until under retention_max_bytes, plus any orphaned temp file left
-by a crashed write. Prints "pruned N artifacts, freed X".
+Apply config.toml's artifact retention policy: first prune artifacts
+older than retention_days (default 7; 0 makes already-dated artifacts
+eligible), then oldest-first until under retention_max_bytes (default
+1 GiB; 0 or less disables the size cap). Standalone gc also cleans up
+orphaned artifact-write temp files at least 10 minutes old.
+Prints "pruned N artifacts, freed X".
 
-Run-log rows are never deleted by pruning — only the artifact file is
-reclaimed. After that, ` + "`sshai q`" + `/` + "`diff`" + ` against a pruned id report
-"artifact pruned" (metadata intact, data reclaimed).
-This is not a complete purge: shell-state/baseline snapshots, host facts,
-audit history, remote staged files and transport/control sockets remain.
+Flags:
+  --dry-run   estimate the same cleanup without deleting files or marking
+              rows pruned. Prints "would prune N artifacts, free X"
 
-` + "`run`" + ` also triggers this same pruning opportunistically when the store
-grows past the size cap; the artifact(s) that triggering run itself just
-wrote are always exempt from that opportunistic pass. A standalone
-` + "`sshai gc`" + ` invocation, like this one, has no such exemption — the
-oldest artifacts go first with no exceptions, including the newest one
-if that's what it takes to get under cap.
+Run-log rows remain after their files are pruned. q and diff cannot read
+the reclaimed data, and verify cannot verify it. This is not a complete
+purge: shell-state/baseline snapshots, host facts, audit history, remote
+staged files, exported JSON and transport/control sockets are outside
+this retention policy. OpenSSH's separate control_persist default is 15m.
+
+run and local also prune opportunistically by age and size, protecting
+all new artifacts from the current invocation. Standalone gc does not
+exempt any artifact from policy.
 `,
 	"help": `sshai help [command]
 
@@ -380,7 +425,7 @@ func Help(args []string, stdout, stderr io.Writer) int {
 // helpOrder entry, from helpSummary.
 func renderHelpDefault() string {
 	var b strings.Builder
-	b.WriteString("sshai — context-frugal remote and explicit local execution for AI agents\n\n")
+	b.WriteString("sshai — remote diagnostics and explicit local execution with retained evidence\n\n")
 	for _, name := range helpOrder {
 		b.WriteString("  " + helpSummary[name] + "\n")
 	}

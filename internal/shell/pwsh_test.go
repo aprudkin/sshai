@@ -3,6 +3,7 @@ package shell
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"errors"
 	"os"
@@ -11,6 +12,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestPwshScriptStartsWithBOMAndPreamble(t *testing.T) {
@@ -185,11 +187,100 @@ func TestPwshParseTolerantOfCRLFWireOutput(t *testing.T) {
 	}
 }
 
-func TestBodySlugStableAcrossCRLF(t *testing.T) {
-	if BodySlug([]byte("Get-Date\r\n")) != BodySlug([]byte("Get-Date\n")) {
-		t.Fatal("slug must normalize CRLF")
-	}
-	if len(BodySlug([]byte("x"))) != 8 {
-		t.Fatal("slug is sha1[:8]")
+func TestPwshStagedCleanupAndStateFailures(t *testing.T) {
+	for _, executable := range []string{"pwsh", "powershell"} {
+		t.Run(executable, func(t *testing.T) {
+			powerShell, err := exec.LookPath(executable)
+			if err != nil {
+				t.Skip(executable + " unavailable")
+			}
+			for _, tc := range []struct {
+				name                    string
+				staged, noState, badCwd bool
+				badEnv, wantState       bool
+				exit                    int
+				diagnostic              string
+			}{
+				{name: "no-state success", staged: true, noState: true},
+				{name: "explicit exit", staged: true, exit: 7, wantState: true},
+				{name: "restore failure", staged: true, badCwd: true, exit: 1, diagnostic: "could not restore saved working directory"},
+				{name: "capture failure", staged: true, badEnv: true, exit: 7, diagnostic: "could not capture shell state"},
+				{name: "ordinary script retained", wantState: true},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					dir := filepath.Join(t.TempDir(), "staged[dir]")
+					if err := os.Mkdir(dir, 0o700); err != nil {
+						t.Fatal(err)
+					}
+					sibling := filepath.Join(dir, "other.ps1")
+					if err := os.WriteFile(sibling, []byte("other invocation"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+					path := filepath.Join(dir, "__SSHAI_stage__.ps1")
+					cwd := t.TempDir()
+					body := "Set-StrictMode -Version Latest\n" +
+						"Set-Location -LiteralPath '" + pwq(cwd) + "' -ErrorAction Stop\n" +
+						"Write-Output 'body-ran'\n"
+					if tc.badEnv {
+						// The body runs in a child scope, the snapshot in the script scope.
+						body += `function script:Get-ChildItem {
+  [CmdletBinding()] param([string] $Path)
+  [pscustomobject]@{ Name = 'PARTIAL'; Value = 'discard-me' }
+  Write-Error 'synthetic snapshot failure'
+}
+`
+					}
+					if tc.exit == 7 {
+						body += "exit 7\n"
+					}
+					var state State
+					if tc.badCwd {
+						state.Cwd = filepath.Join(dir, "missing'[dir]")
+					}
+					var script []byte
+					if tc.noState {
+						script = PwshScriptNoState(body, "END", "MARK")
+					} else {
+						script = PwshScriptFollow(body, state, nil, "END", "MARK")
+					}
+					if tc.staged {
+						script = StagedPwshScript(script)
+					}
+					if err := os.WriteFile(path, script, 0o600); err != nil {
+						t.Fatal(err)
+					}
+					ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+					defer cancel()
+					cmd := exec.CommandContext(ctx, powerShell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", path)
+					raw, err := cmd.CombinedOutput()
+					if ctx.Err() != nil || cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != tc.exit {
+						t.Fatalf("exit=%v, output=%q", err, raw)
+					}
+					var output []byte
+					if tc.noState {
+						output = PwshParseNoState(raw, "END")
+					} else {
+						var snapshot State
+						var ok bool
+						output, snapshot, ok = PwshParse(raw, "END")
+						if ok != tc.wantState || ok && filepath.Clean(snapshot.Cwd) != filepath.Clean(cwd) {
+							t.Fatalf("snapshot: ok=%t cwd=%q; output=%q", ok, snapshot.Cwd, output)
+						}
+					}
+					if text := string(output); strings.Contains(text, "body-ran") == tc.badCwd ||
+						strings.Contains(text, "MARK") == tc.badCwd ||
+						(tc.diagnostic != "" && !strings.Contains(text, tc.diagnostic)) ||
+						strings.Contains(text, "could not remove staged PowerShell script") {
+						t.Fatalf("unexpected output %q", output)
+					}
+					if _, err := os.Stat(path); (tc.staged && !os.IsNotExist(err)) || (!tc.staged && err != nil) {
+						t.Fatalf("script file: staged=%t stat=%v", tc.staged, err)
+					}
+					if data, err := os.ReadFile(sibling); err != nil || string(data) != "other invocation" {
+						t.Fatalf("neighboring stage changed: %q, %v", data, err)
+					}
+				})
+			}
+		})
 	}
 }

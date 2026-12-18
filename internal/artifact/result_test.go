@@ -19,7 +19,7 @@ func TestRenderResultSchemaShape(t *testing.T) {
 		{
 			ID: "a17", Host: "pg-prod-01", Ctx: "default", Command: "df -h",
 			Exit: 0, Bytes: 1024, Lines: 3, SHA256: "abc123",
-			DurationMs: 500, Truncated: false, Binary: false, Ts: ts,
+			DurationMs: 500, Truncated: false, Binary: false, Ts: ts, Interpreter: "bash",
 			AcceptedHostKeyAlgorithm: "ssh-ed25519", AcceptedHostKeyFingerprint: "SHA256:abc123",
 		},
 		{
@@ -48,6 +48,9 @@ func TestRenderResultSchemaShape(t *testing.T) {
 		t.Fatalf("len(runs)=%d, want 2", len(runs))
 	}
 	r0, _ := runs[0].(map[string]any)
+	if _, ok := r0["interpreter"]; ok {
+		t.Fatalf("interpreter changed the v1 run schema: %v", r0)
+	}
 	if r0["artifact_path"] != filepath.Join("/root", "art", "a17") {
 		t.Fatalf("artifact_path=%v", r0["artifact_path"])
 	}

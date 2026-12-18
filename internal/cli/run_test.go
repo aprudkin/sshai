@@ -143,17 +143,7 @@ func TestRunProbeTransportErrorProducesTransportErrorPassport(t *testing.T) {
 	}
 }
 
-// pwshTr fakes the Windows Put+Exec sequence. Put records every
-// remotePath it was given — the regression-test hook for the BodySlug
-// bug fixed in b6c3f18 (slugging the wrapped script, which carries a
-// fresh random sentinel every run, made the remote path differ on every
-// single call). Since the sentinel travels inside the uploaded script
-// file rather than over Exec's stdin (the Windows path's Exec call passes
-// nil stdin — the body was already delivered via Put), Put reads the
-// staged file back and extracts the sentinel from it with the same
-// sentinelFromStdin helper the bash fakes use: PwshScript embeds the
-// sentinel between single quotes too ("Write-Output '<sentinel>'"), the
-// same shape BashWrap uses, so the existing extractor works unmodified.
+// pwshTr records each upload and simulates a PowerShell DefaultShell.
 type pwshTr struct {
 	putPaths []string
 	lastCmd  string
@@ -171,20 +161,19 @@ func (f *pwshTr) Put(host, localPath, remotePath string, _ time.Duration) error 
 }
 
 func (f *pwshTr) Exec(host, cmd string, stdin []byte, _ time.Duration) (transport.Result, error) {
+	if cmd == "uname -s" || !strings.HasPrefix(cmd, "& ") {
+		return transport.Result{ExitCode: 1}, nil
+	}
+	if strings.Contains(cmd, "New-Item") {
+		return transport.Result{}, nil
+	}
 	f.lastCmd = cmd
 	env := base64.StdEncoding.EncodeToString([]byte("PATH=/usr/bin"))
 	out := []byte("hello\n\n" + f.sentinel + "\n/tmp\n" + env + "\n")
 	return transport.Result{ExitCode: 0, Output: out}, nil
 }
 
-// TestRunWindowsHappyPathAndStableSlug covers the Windows branch
-// end to end (Facts.OS=="windows"): Put is called with the expected
-// RemoteDir/<slug>.ps1 path, Exec's command is built via PwshInvocation
-// with the expected pwsh-form flags, and the passport reflects the
-// parsed exit/output. It then re-runs the identical command and asserts
-// the remote path is unchanged — the direct regression test for the
-// BodySlug bug fixed in b6c3f18 (see pwshTr's doc comment).
-func TestRunWindowsHappyPathAndStableSlug(t *testing.T) {
+func TestRunWindowsUsesDistinctStagingFiles(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv("SSHAI_ROOT", root)
 	if err := session.SaveFacts(root, "dc01", session.Facts{OS: "windows", Shell: shell.PwshDefaultShell, Form: "pwsh"}); err != nil {
@@ -198,11 +187,10 @@ func TestRunWindowsHappyPathAndStableSlug(t *testing.T) {
 		t.Fatalf("rc=%d stderr=%s", rc, errB.String())
 	}
 
-	wantSlug := shell.BodySlug([]byte("Get-Date"))
-	wantPath := shell.RemoteDir + "/" + wantSlug + ".ps1"
-	if len(f.putPaths) != 1 || f.putPaths[0] != wantPath {
-		t.Fatalf("Put remotePath(s) = %v, want exactly [%q]", f.putPaths, wantPath)
+	if len(f.putPaths) != 1 || !strings.HasPrefix(f.putPaths[0], shell.RemoteDir+"/") || !strings.HasSuffix(f.putPaths[0], ".ps1") {
+		t.Fatalf("invalid staging path: %v", f.putPaths)
 	}
+	wantPath := f.putPaths[0]
 	if !strings.Contains(f.lastCmd, "-NoProfile -ExecutionPolicy Bypass -File "+wantPath) {
 		t.Fatalf("Exec command = %q, want it to invoke -File %s", f.lastCmd, wantPath)
 	}
@@ -220,8 +208,8 @@ func TestRunWindowsHappyPathAndStableSlug(t *testing.T) {
 	if len(f.putPaths) != 2 {
 		t.Fatalf("expected two Put calls total after a second identical run, got %d: %v", len(f.putPaths), f.putPaths)
 	}
-	if f.putPaths[1] != f.putPaths[0] {
-		t.Fatalf("remote path changed across two runs of the identical command: %q != %q (BodySlug regression)", f.putPaths[1], f.putPaths[0])
+	if f.putPaths[1] == f.putPaths[0] || !strings.HasSuffix(f.lastCmd, "-File "+f.putPaths[1]+"; exit $LASTEXITCODE") {
+		t.Fatalf("second run did not use a distinct uploaded script: %v %q", f.putPaths, f.lastCmd)
 	}
 }
 
@@ -324,10 +312,10 @@ func TestRunWindowsBodySelectsPowerShellHost(t *testing.T) {
 				t.Fatalf("rc=%d stderr=%s", rc, errB.String())
 			}
 
-			wantPath := shell.RemoteDir + "/" + shell.BodySlug(body) + ".ps1"
-			if len(f.putPaths) != 1 || f.putPaths[0] != wantPath {
-				t.Fatalf("Put remotePath(s) = %v, want exactly [%q]", f.putPaths, wantPath)
+			if len(f.putPaths) != 1 {
+				t.Fatalf("expected one upload, got %v", f.putPaths)
 			}
+			wantPath := f.putPaths[0]
 			if !strings.HasPrefix(f.lastCmd, `& "`+tt.executable+`"`) {
 				t.Fatalf("Exec command did not select %s: %q", tt.name, f.lastCmd)
 			}
@@ -335,6 +323,29 @@ func TestRunWindowsBodySelectsPowerShellHost(t *testing.T) {
 				t.Fatalf("Exec command = %q, want body-file invocation for %s", f.lastCmd, wantPath)
 			}
 		})
+	}
+}
+
+func TestForcedWindowsPowerShellDoesNotPoisonAutomaticSelection(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("SSHAI_ROOT", root)
+	tr := &pwshTr{}
+	for _, tc := range []struct {
+		flags []string
+		want  string
+	}{
+		{[]string{"--powershell-host", "windows-powershell"}, shell.WindowsPowerShellShell},
+		{nil, shell.PwshDefaultShell},
+	} {
+		var out, diag bytes.Buffer
+		if rc := runWith(tr, append(tc.flags, "win", "--", "Get-Date"), &out, &diag); rc != 0 || !strings.Contains(tr.lastCmd, tc.want) {
+			t.Fatalf("rc=%d command=%s stderr=%s", rc, tr.lastCmd, &diag)
+		}
+	}
+	// The cached PowerShell 7 does not prove that the requested 5.1 is present.
+	var out, diag bytes.Buffer
+	if rc := runWith(&setupFailureTr{}, []string{"--powershell-host", "windows-powershell", "win", "--", "Get-Date"}, &out, &diag); rc != exitSetup {
+		t.Fatalf("missing interpreter: rc=%d %s %s", rc, &out, &diag)
 	}
 }
 
@@ -353,9 +364,8 @@ func TestRunWindowsIgnoresPOSIXShell(t *testing.T) {
 	if rc != 0 {
 		t.Fatalf("rc=%d stderr=%s", rc, errB.String())
 	}
-	wantPath := shell.RemoteDir + "/" + shell.BodySlug([]byte("Get-Date")) + ".ps1"
-	if len(f.putPaths) != 1 || f.putPaths[0] != wantPath {
-		t.Fatalf("Put remotePath(s) = %v, want exactly [%q]", f.putPaths, wantPath)
+	if len(f.putPaths) != 1 || !strings.Contains(f.lastCmd, "-File "+f.putPaths[0]) {
+		t.Fatalf("did not execute the uploaded script: %v %s", f.putPaths, f.lastCmd)
 	}
 	if !strings.HasPrefix(f.lastCmd, `& "`+shell.PwshDefaultShell+`"`) ||
 		strings.Contains(f.lastCmd, "/bin/ash") {
@@ -422,6 +432,32 @@ func (f *fakeTr) Exec(host, cmd string, stdin []byte, _ time.Duration) (transpor
 func (f *fakeTr) Put(host, l, r string, _ time.Duration) error {
 	f.calls++
 	return nil
+}
+
+type truncatedSnapshotTr struct{ fakeTr }
+
+func (f *truncatedSnapshotTr) Exec(host, cmd string, stdin []byte, timeout time.Duration) (transport.Result, error) {
+	r, err := f.fakeTr.Exec(host, cmd, stdin, timeout)
+	r.Truncated = true
+	return r, err
+}
+
+func TestTruncatedCaptureDoesNotReplaceValidState(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("SSHAI_ROOT", root)
+	seedLinuxFacts(t, root, "web")
+	if err := session.SaveState(root, "web", "test", shell.State{Cwd: "/original"}); err != nil {
+		t.Fatal(err)
+	}
+	var out, diag bytes.Buffer
+	rc := runWith(&truncatedSnapshotTr{}, []string{"--ctx", "test", "web", "--", "pwd"}, &out, &diag)
+	st, ok, err := session.LoadState(root, "web", "test")
+	if rc != 0 || err != nil || !ok || st.Cwd != "/original" {
+		t.Fatalf("rc=%d state=%+v err=%v stderr=%s", rc, st, err, &diag)
+	}
+	if _, found, err := session.LoadBaseline(root, "web"); found || err != nil {
+		t.Fatalf("truncated capture established baseline: found=%v err=%v", found, err)
+	}
 }
 
 func TestRunLinuxShellSelection(t *testing.T) {
@@ -689,8 +725,7 @@ func TestRunAcceptNewHostKeyRequiresOneExactTarget(t *testing.T) {
 			f := &probeThenRunTr{}
 			var out, errB bytes.Buffer
 			rc := runWith(f, tc.args, &out, &errB)
-			if rc != exitUsage ||
-				!strings.Contains(errB.String(), "must name exactly one host alias") {
+			if rc != exitUsage || !strings.Contains(errB.String(), "host alias") {
 				t.Fatalf("rc=%d stdout=%q stderr=%q", rc, out.String(), errB.String())
 			}
 			if len(f.calls) != 0 {
@@ -1097,20 +1132,6 @@ func TestRunDeltaRenderErrorFallsBackToNormalPassport(t *testing.T) {
 	}
 }
 
-// TestRunDeltaBinaryArtifactSuppressesDiffBody is the task-review
-// regression test: a binary artifact (NUL detected within the first 8KiB
-// of output — the same rule artifact.RenderPassport already uses to
-// suppress its own tail/inline body) must not get a text unified diff of
-// raw binary bytes even when a previous run for the key exists. Before
-// this fix, the opts.Delta && havePrev branch called delta.Render
-// unconditionally, so a binary artifact would get "binary=1" on its status
-// line immediately followed by a garbled diff of raw bytes — suppression
-// depended on whether a previous run happened to exist, an accident of
-// history rather than a deliberate rule. Per the required fix shape, the
-// binary case routes through RenderPassport directly instead: no diff
-// body, but the status line still carries delta=aN via Meta.DeltaBase (set
-// before Save regardless of the branch taken), so "a previous run exists"
-// is still communicated.
 func TestRunDeltaBinaryArtifactSuppressesDiffBody(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv("SSHAI_ROOT", root)
@@ -1142,8 +1163,8 @@ func TestRunDeltaBinaryArtifactSuppressesDiffBody(t *testing.T) {
 	if !strings.Contains(p2, "binary=1") {
 		t.Fatalf("second run must still be classified binary: %q", p2)
 	}
-	if !strings.Contains(p2, "delta=a1") {
-		t.Fatalf("second run status line must carry delta=a1 even without a diff body: %q", p2)
+	if strings.Contains(p2, "delta=") {
+		t.Fatalf("binary output must not select a delta base: %q", p2)
 	}
 	if strings.Contains(p2, "-bin") || strings.Contains(p2, "+bin") || strings.Contains(p2, "@@") {
 		t.Fatalf("binary artifact must not get a text diff body (unified-diff markers found): %q", p2)

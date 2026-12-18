@@ -33,6 +33,7 @@ CREATE TABLE IF NOT EXISTS runs (
   failure_phase TEXT NOT NULL DEFAULT '',
   remote_completion TEXT NOT NULL DEFAULT '',
   shell_state_mode TEXT NOT NULL DEFAULT '',
+  interpreter TEXT NOT NULL DEFAULT '',
   accepted_host_key_algorithm TEXT NOT NULL DEFAULT '',
   accepted_host_key_fingerprint TEXT NOT NULL DEFAULT '',
   bytes INTEGER NOT NULL, lines INTEGER NOT NULL,
@@ -47,6 +48,11 @@ CREATE INDEX IF NOT EXISTS idx_runs_host_ts ON runs(host, ts);
 // ErrPruned is returned by Get when the artifact file for an existing run
 // has been pruned (retention policy) while the row remains for audit history.
 var ErrPruned = errors.New("artifact pruned")
+
+type runNotFoundError string
+
+func (e runNotFoundError) Error() string { return "run " + string(e) + ": not found" }
+func (runNotFoundError) Unwrap() error   { return sql.ErrNoRows }
 
 // Store holds the SQLite run-log index and the artifact directory beneath
 // a single root directory.
@@ -104,8 +110,8 @@ func ensureStoreDir(path string) error {
 	return nil
 }
 
-// ensureRunColumns migrates databases created before optional transport
-// evidence fields were persisted. The post-error recheck makes concurrent
+// ensureRunColumns adds metadata columns to legacy databases.
+// The post-error recheck makes concurrent
 // first-open migrations idempotent without matching driver error strings.
 func ensureRunColumns(db *sql.DB) error {
 	columns := []struct {
@@ -119,6 +125,7 @@ func ensureRunColumns(db *sql.DB) error {
 		{"failure_phase", "failure_phase TEXT NOT NULL DEFAULT ''"},
 		{"remote_completion", "remote_completion TEXT NOT NULL DEFAULT ''"},
 		{"shell_state_mode", "shell_state_mode TEXT NOT NULL DEFAULT ''"},
+		{"interpreter", "interpreter TEXT NOT NULL DEFAULT ''"},
 		{"accepted_host_key_algorithm", "accepted_host_key_algorithm TEXT NOT NULL DEFAULT ''"},
 		{"accepted_host_key_fingerprint", "accepted_host_key_fingerprint TEXT NOT NULL DEFAULT ''"},
 	}
@@ -183,11 +190,11 @@ func (s *Store) Save(m Meta, key string, data []byte) (Meta, error) {
 	defer tx.Rollback()
 
 	res, err := tx.Exec(
-		`INSERT INTO runs (ts,host,ctx,command,key,exit,transport_error,transport_diagnostic,setup_error,setup_diagnostic,local_error,failure_phase,remote_completion,accepted_host_key_algorithm,accepted_host_key_fingerprint,bytes,lines,sha256,duration_ms,truncated,binary,delta_base,shell_state_mode)
-		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		`INSERT INTO runs (ts,host,ctx,command,key,exit,transport_error,transport_diagnostic,setup_error,setup_diagnostic,local_error,failure_phase,remote_completion,accepted_host_key_algorithm,accepted_host_key_fingerprint,bytes,lines,sha256,duration_ms,truncated,binary,delta_base,shell_state_mode,interpreter)
+		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		m.Ts.UTC().Format(time.RFC3339), m.Host, m.Ctx, m.Command, key, m.Exit, m.TransportErr, m.TransportDiagnostic, m.SetupErr, m.SetupDiagnostic, m.LocalError, m.FailurePhase, m.RemoteCompletion,
 		m.AcceptedHostKeyAlgorithm, m.AcceptedHostKeyFingerprint, m.Bytes, m.Lines, m.SHA256, m.DurationMs,
-		boolToInt(m.Truncated), boolToInt(m.Binary), m.DeltaBase, m.ShellStateMode,
+		boolToInt(m.Truncated), boolToInt(m.Binary), m.DeltaBase, m.ShellStateMode, m.Interpreter,
 	)
 	if err != nil {
 		return Meta{}, fmt.Errorf("insert run: %w", err)
@@ -221,13 +228,13 @@ func (s *Store) Get(id string) (Meta, string, error) {
 	var tsStr string
 	var truncated, binary, pruned int
 	row := s.DB.QueryRow(
-		`SELECT art_id, ts, host, ctx, command, exit, transport_error, transport_diagnostic, setup_error, setup_diagnostic, local_error, failure_phase, remote_completion, accepted_host_key_algorithm, accepted_host_key_fingerprint, bytes, lines, sha256, duration_ms, truncated, binary, shell_state_mode, delta_base, pruned
+		`SELECT art_id, ts, host, ctx, command, exit, transport_error, transport_diagnostic, setup_error, setup_diagnostic, local_error, failure_phase, remote_completion, accepted_host_key_algorithm, accepted_host_key_fingerprint, bytes, lines, sha256, duration_ms, truncated, binary, shell_state_mode, interpreter, delta_base, pruned
 		 FROM runs WHERE art_id=?`, id)
 	if err := row.Scan(&m.ID, &tsStr, &m.Host, &m.Ctx, &m.Command, &m.Exit, &m.TransportErr, &m.TransportDiagnostic, &m.SetupErr, &m.SetupDiagnostic, &m.LocalError, &m.FailurePhase, &m.RemoteCompletion,
 		&m.AcceptedHostKeyAlgorithm, &m.AcceptedHostKeyFingerprint, &m.Bytes, &m.Lines, &m.SHA256, &m.DurationMs,
-		&truncated, &binary, &m.ShellStateMode, &m.DeltaBase, &pruned); err != nil {
+		&truncated, &binary, &m.ShellStateMode, &m.Interpreter, &m.DeltaBase, &pruned); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return Meta{}, "", fmt.Errorf("run %s: not found", id)
+			return Meta{}, "", runNotFoundError(id)
 		}
 		return Meta{}, "", fmt.Errorf("get run %s: %w", id, err)
 	}
@@ -250,14 +257,14 @@ func (s *Store) Get(id string) (Meta, string, error) {
 	return m, filepath.Join(s.Root, "art", m.ID), nil
 }
 
-// LastByKey returns the most recent non-pruned run with the given key, for
-// use as the base of a --delta comparison. ok is false if no such run exists.
+// LastByKey is the stateful history lookup, including legacy records.
+// Use LastDeltaBase to select an eligible comparison run.
 func (s *Store) LastByKey(key string) (Meta, bool, error) {
 	return s.LastByKeyMode(key, ShellStateStateful)
 }
 
-// LastByKeyMode separates automatic comparisons by recorded mode. Stateful
-// callers retain legacy history; no-state callers require positive evidence.
+// LastByKeyMode searches non-pruned history by recorded mode. Stateful
+// history includes legacy records; no-state history requires an explicit mode.
 func (s *Store) LastByKeyMode(key, mode string) (Meta, bool, error) {
 	if mode != ShellStateStateful && mode != ShellStateNone {
 		return Meta{}, false, fmt.Errorf("invalid shell-state mode %q", mode)
@@ -266,13 +273,13 @@ func (s *Store) LastByKeyMode(key, mode string) (Meta, bool, error) {
 	var tsStr string
 	var truncated, binary int
 	row := s.DB.QueryRow(
-		`SELECT art_id, ts, host, ctx, command, exit, transport_error, transport_diagnostic, setup_error, setup_diagnostic, local_error, failure_phase, remote_completion, accepted_host_key_algorithm, accepted_host_key_fingerprint, bytes, lines, sha256, duration_ms, truncated, binary, shell_state_mode, delta_base
+		`SELECT art_id, ts, host, ctx, command, exit, transport_error, transport_diagnostic, setup_error, setup_diagnostic, local_error, failure_phase, remote_completion, accepted_host_key_algorithm, accepted_host_key_fingerprint, bytes, lines, sha256, duration_ms, truncated, binary, shell_state_mode, interpreter, delta_base
 		 FROM runs WHERE key=? AND pruned=0 AND setup_error=''
 		 AND (shell_state_mode=? OR (?='stateful' AND shell_state_mode=''))
 		 ORDER BY id DESC LIMIT 1`, key, mode, mode)
 	if err := row.Scan(&m.ID, &tsStr, &m.Host, &m.Ctx, &m.Command, &m.Exit, &m.TransportErr, &m.TransportDiagnostic, &m.SetupErr, &m.SetupDiagnostic, &m.LocalError, &m.FailurePhase, &m.RemoteCompletion,
 		&m.AcceptedHostKeyAlgorithm, &m.AcceptedHostKeyFingerprint, &m.Bytes, &m.Lines, &m.SHA256, &m.DurationMs,
-		&truncated, &binary, &m.ShellStateMode, &m.DeltaBase); err != nil {
+		&truncated, &binary, &m.ShellStateMode, &m.Interpreter, &m.DeltaBase); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return Meta{}, false, nil
 		}
@@ -287,6 +294,36 @@ func (s *Store) LastByKeyMode(key, mode string) (Meta, bool, error) {
 	m.Ts = ts
 	m.FailurePhase, m.RemoteCompletion = failureEvidence(m)
 	return m, true, nil
+}
+
+// LastDeltaBase returns the newest comparable predecessor. An empty ID means
+// the current result is ineligible or no matching predecessor exists.
+func (s *Store) LastDeltaBase(key string, current *Meta) (string, time.Time, error) {
+	if current.Exit != 0 || current.Truncated || current.Binary ||
+		current.TransportErr != "" || current.SetupErr != "" || current.LocalError != "" ||
+		current.Interpreter == "" || (current.ShellStateMode != ShellStateStateful && current.ShellStateMode != ShellStateNone) {
+		return "", time.Time{}, nil
+	}
+
+	// The key normalizes whitespace; compare the stored command as well so
+	// differences inside quoted arguments cannot select the same base.
+	var id, tsStr string
+	err := s.DB.QueryRow(`SELECT art_id, ts FROM runs
+		WHERE key=? AND host=? AND ctx=? AND command=? AND shell_state_mode=? AND interpreter=?
+		AND pruned=0 AND exit=0 AND transport_error='' AND setup_error='' AND local_error=''
+		AND truncated=0 AND binary=0
+		ORDER BY id DESC LIMIT 1`, key, current.Host, current.Ctx, current.Command, current.ShellStateMode, current.Interpreter).Scan(&id, &tsStr)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", time.Time{}, nil
+	}
+	if err != nil {
+		return "", time.Time{}, fmt.Errorf("last by key %s: %w", key, err)
+	}
+	ts, err := time.Parse(time.RFC3339, tsStr)
+	if err != nil {
+		return "", time.Time{}, fmt.Errorf("parse ts for key %s: %w", key, err)
+	}
+	return id, ts, nil
 }
 
 // Close closes the underlying database connection.

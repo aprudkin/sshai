@@ -22,10 +22,11 @@ type Facts struct {
 	OS                  string // "linux" | "windows"
 	Shell               string
 	Form                string // "" | "cmd" | "pwsh"
+	ExplicitOnly        bool   `json:"explicit_only,omitempty"`
 	WindowsProbeVersion int    `json:"windows_probe_version,omitempty"`
 }
 
-const currentWindowsProbeVersion = 2
+const currentWindowsProbeVersion = 3
 
 var stateComponentRe = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
 

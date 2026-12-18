@@ -80,3 +80,55 @@ func (o RunOutcome) ExitCode() int {
 		return exitUsage
 	}
 }
+
+func (k runOutcomeKind) name() string {
+	switch k {
+	case runOutcomeSuccess:
+		return "success"
+	case runOutcomeRemoteNonZero:
+		return "remote_nonzero"
+	case runOutcomeLocalFailure:
+		return "local_failure"
+	case runOutcomeTransportFailure:
+		return "transport_failure"
+	case runOutcomeSetupFailure:
+		return "setup_failure"
+	case runOutcomePolicyDenied:
+		return "policy_denied"
+	case runOutcomeInternalFailure:
+		return "internal_failure"
+	default:
+		return "invalid"
+	}
+}
+
+func makeResultEntryV2(root, host string, o RunOutcome) artifact.ResultEntryV2 {
+	kind := o.Kind()
+	entry := artifact.ResultEntryV2{Host: host, Status: kind.name()}
+	if kind == runOutcomeInvalid {
+		entry.Status = runOutcomeInternalFailure.name()
+	}
+	if meta, ok := o.Meta(); ok {
+		saved := artifact.ResultEntryForMeta(root, meta)
+		entry.ResultEntry = &saved
+		entry.Interpreter = meta.Interpreter
+		entry.RemoteCompletion = saved.RemoteCompletion
+		switch kind {
+		case runOutcomeSuccess:
+			entry.Command = saved.Command
+			entry.Exit = &saved.Exit
+		case runOutcomeRemoteNonZero:
+			entry.Exit = &saved.Exit
+		default:
+			if entry.RemoteCompletion == "" {
+				entry.RemoteCompletion = "unknown"
+			}
+		}
+	} else if kind == runOutcomePolicyDenied {
+		entry.RemoteCompletion = "not_started"
+	} else {
+		// Missing evidence is not proof that the body was never dispatched.
+		entry.RemoteCompletion = "unknown"
+	}
+	return entry
+}

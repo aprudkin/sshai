@@ -38,18 +38,15 @@ func finalizeRun(store *artifact.Store, result runFinalization, stdout, stderr i
 
 	// Lookup must precede Save, both to exclude this run and to persist its
 	// DeltaBase in that same save. Lookup failure must not discard new output.
-	var prevMeta artifact.Meta
-	var havePrev bool
+	var prevID string
+	var prevTs time.Time
 	if result.delta {
 		var err error
-		prevMeta, havePrev, err = store.LastByKeyMode(key, meta.ShellStateMode)
+		prevID, prevTs, err = store.LastDeltaBase(key, &meta)
 		if err != nil {
 			fmt.Fprintf(stderr, "%s: delta lookup for %s: %v\n", result.subcommand, meta.Host, err)
-			havePrev = false
 		}
-		if havePrev {
-			meta.DeltaBase = prevMeta.ID
-		}
+		meta.DeltaBase = prevID
 	}
 
 	savedMeta, err := store.Save(meta, key, out)
@@ -60,10 +57,9 @@ func finalizeRun(store *artifact.Store, result runFinalization, stdout, stderr i
 
 	artPath := filepath.Join(store.Root, "art", savedMeta.ID)
 	var passport string
-	switch {
-	case result.delta && havePrev && !savedMeta.Binary:
-		prevPath := filepath.Join(store.Root, "art", prevMeta.ID)
-		deltaBody, err := delta.Render(prevPath, out, prevMeta.ID, prevMeta.Ts, result.budget)
+	if prevID != "" {
+		prevPath := filepath.Join(store.Root, "art", prevID)
+		deltaBody, err := delta.Render(prevPath, out, prevID, prevTs, result.budget)
 		if err != nil {
 			// Save and DeltaBase survive a missing predecessor body or other
 			// rendering error; only presentation falls back to the passport.
@@ -72,10 +68,9 @@ func finalizeRun(store *artifact.Store, result runFinalization, stdout, stderr i
 		} else {
 			passport = artifact.StatusLine(savedMeta) + "\nfile=" + artPath + "\n" + deltaBody
 		}
-	default:
-		// Binary output stays metadata-only, without losing a valid DeltaBase.
+	} else {
 		passport = artifact.RenderPassport(savedMeta, artPath, out, result.budget)
-		if result.delta && !havePrev {
+		if result.delta {
 			passport += "\ndelta: no previous run for this key" // #nosec G101 -- user-facing delta status, not a credential.
 		}
 	}

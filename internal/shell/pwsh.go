@@ -3,9 +3,7 @@ package shell
 
 import (
 	"bytes"
-	"crypto/sha1" // #nosec G505 -- SHA-1 is only an OpenSSH-compatible filename slug, not a security digest.
 	"encoding/base64"
-	"encoding/hex"
 	"sort"
 	"strings"
 )
@@ -18,13 +16,11 @@ const (
 )
 
 // RemoteDir is the remote scratch directory a staged script is uploaded
-// to, relative to the SSH login's home directory: the remote file is
-// <RemoteDir>/<slug>.ps1 (see BodySlug). The staging-dir + slug-filename
-// convention is ported from ps_ssh.py's REMOTE_DIR (".claude-ps-ssh",
-// staged as f"{REMOTE_DIR}/{slug}.ps1"); only the value is renamed here,
-// to sshai's own scratch-dir convention (see ~/.sshai/ in the design
-// doc), not ps_ssh.py's Claude-Code-specific one.
+// to, relative to the SSH login's home directory. Each invocation gets
+// its own .ps1 file.
 const RemoteDir = ".sshai"
+
+const pwshBOM = "\xef\xbb\xbf"
 
 // pwq single-quotes s for safe embedding inside a PowerShell single-quoted
 // string literal, doubling any embedded single quote — the only character
@@ -44,9 +40,10 @@ func pwq(s string) string {
 // a blank line, the sentinel, the remote cwd, and a base64-encoded env
 // dump, all consumed by PwshParse. The try/finally state epilogue itself is
 // new to sshai, not part of ps_ssh.py, which never captured state this way.
-// The returned bytes
-// are meant to be scp-staged to <RemoteDir>/<slug>.ps1 and invoked with
-// -File, keeping body text out of interpreter argv. This is argv protection,
+// Failure to restore cwd aborts before the body, while failure to capture
+// state omits the state frame without replacing the body's exit status.
+// The returned bytes are meant for -File, keeping body text out of
+// interpreter argv. This is argv protection,
 // not secret handling: staged scripts and captured output can retain body-derived
 // data; output is not redacted. Do not embed secret values in body.
 // Ported from ps_ssh.py (BOM + encoding preamble; the try/finally state
@@ -82,7 +79,11 @@ func pwshScript(body string, st State, restore map[string]string, sentinel, mark
 	b.WriteString("# literal \"?\" ON THE HOST, before the pipe. Ported from ps_ssh.py.\n")
 
 	if st.Cwd != "" {
-		b.WriteString("Set-Location -LiteralPath '" + pwq(st.Cwd) + "' -ErrorAction SilentlyContinue\n")
+		b.WriteString("try {\n")
+		b.WriteString("  Set-Location -LiteralPath '" + pwq(st.Cwd) + "' -ErrorAction Stop\n")
+		b.WriteString("} catch {\n")
+		b.WriteString("  Write-Output 'sshai: could not restore saved working directory: " + pwq(st.Cwd) + "'\n")
+		b.WriteString("  exit 1\n}\n")
 	}
 
 	names := make([]string, 0, len(restore))
@@ -117,17 +118,51 @@ func pwshScript(body string, st State, restore map[string]string, sentinel, mark
 	b.WriteString("  $_ | Out-String | Write-Output\n")
 	b.WriteString("  $__sshai_rc = 1\n")
 	b.WriteString("} finally {\n")
-	b.WriteString("  Write-Output ''\n")
-	b.WriteString("  Write-Output '" + pwq(sentinel) + "'\n")
+	indent := "  "
 	if captureState {
-		b.WriteString("  Write-Output (Get-Location).Path\n")
-		b.WriteString("  $__sshai_env = (Get-ChildItem env: | ForEach-Object { \"$($_.Name)=$($_.Value)\" }) -join \"`n\"\n")
-		b.WriteString("  Write-Output ([Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($__sshai_env)))\n")
+		b.WriteString("  try {\n")
+		b.WriteString("    $__sshai_cwd = (Get-Location -ErrorAction Stop).Path\n")
+		b.WriteString("    $__sshai_env = (Get-ChildItem env: -ErrorAction Stop | ForEach-Object { \"$($_.Name)=$($_.Value)\" }) -join \"`n\"\n")
+		b.WriteString("    $__sshai_dump = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($__sshai_env))\n")
+		indent = "    "
+	}
+	b.WriteString(indent + "Write-Output ''\n")
+	b.WriteString(indent + "Write-Output '" + pwq(sentinel) + "'\n")
+	if captureState {
+		b.WriteString("    Write-Output $__sshai_cwd\n")
+		b.WriteString("    Write-Output $__sshai_dump\n")
+		b.WriteString("  } catch {\n")
+		b.WriteString("    Write-Output 'sshai: could not capture shell state'\n")
+		b.WriteString("  }\n")
 	}
 	b.WriteString("}\n")
 	b.WriteString("exit $__sshai_rc\n")
 
-	return append([]byte{0xEF, 0xBB, 0xBF}, []byte(b.String())...)
+	return append([]byte(pwshBOM), b.String()...)
+}
+
+// StagedPwshScript adds self-cleanup to a remote script invoked with -File.
+// Capture the original absolute path before running any of the script, so
+// finally still targets that file if the body changes location or exits.
+// Do not use this wrapper for local scripts.
+func StagedPwshScript(script []byte) []byte {
+	const prefix = pwshBOM + `Set-Variable -Name __sshai_staged_path -Value $PSCommandPath -Option ReadOnly
+try {
+`
+	const suffix = `
+} finally {
+  try {
+    [System.IO.File]::Delete($__sshai_staged_path)
+  } catch {
+    Write-Output 'sshai: could not remove staged PowerShell script'
+  }
+}
+`
+	script = bytes.TrimPrefix(script, []byte(pwshBOM))
+	staged := make([]byte, 0, len(prefix)+len(script)+len(suffix))
+	staged = append(staged, prefix...)
+	staged = append(staged, script...)
+	return append(staged, suffix...)
 }
 
 // PwshInvocation builds the remote command string for the resolved
@@ -243,17 +278,4 @@ func decodePwshEnvDump(b64 string) map[string]string {
 		env[name] = value
 	}
 	return env
-}
-
-// BodySlug returns the first 8 hex characters of the SHA-1 digest of
-// body, normalized the same way ps_ssh.py's slug_for/normalize_body pair
-// does: CRLF collapsed to LF, then trailing newlines trimmed. Two bodies
-// that differ only in line-ending or trailing-newline style land on the
-// same remote file (<RemoteDir>/<slug>.ps1), so an already-staged script
-// is reused instead of re-uploaded. Ported from ps_ssh.py.
-func BodySlug(body []byte) string {
-	normalized := bytes.ReplaceAll(body, []byte("\r\n"), []byte("\n"))
-	normalized = bytes.TrimRight(normalized, "\n")
-	sum := sha1.Sum(normalized) // #nosec G401 -- non-security filename slug for remote script reuse.
-	return hex.EncodeToString(sum[:])[:8]
 }

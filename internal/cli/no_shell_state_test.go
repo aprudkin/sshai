@@ -53,12 +53,16 @@ func (f *noStateTr) Exec(host, cmd string, stdin []byte, timeout time.Duration) 
 	return f.ExecStream(host, cmd, stdin, timeout, nil)
 }
 
-func (f *noStateTr) ExecStream(_ string, cmd string, _ []byte, timeout time.Duration, emit func([]byte)) (transport.Result, error) {
+func (f *noStateTr) ExecStream(_ string, cmd string, stdin []byte, timeout time.Duration, emit func([]byte)) (transport.Result, error) {
 	f.execs++
 	f.invocation = cmd
 	f.budgets = append(f.budgets, timeout)
 	if cmd == "uname -s" {
 		return transport.Result{Output: []byte("Linux\n")}, nil
+	}
+	if len(stdin) > 0 {
+		f.script = string(stdin)
+		return transport.Result{Output: []byte("permitted\n\n" + sentinelFromStdin(stdin) + "\n")}, nil
 	}
 	markers := regexp.MustCompile(`Write-Output '(__SSHAI_[^']+)'`).FindAllStringSubmatch(f.script, -1)
 	var marker, sentinel string
@@ -206,17 +210,53 @@ func TestNoShellStatePersistenceAndEvidence(t *testing.T) {
 	}
 }
 
-func TestNoShellStateUnsupportedPaths(t *testing.T) {
+func TestNoShellStateLocalUnsupported(t *testing.T) {
 	for _, shellName := range []string{"bash", "pwsh"} {
 		var out, errOut bytes.Buffer
 		rc := localWithRunner(func([]string, []byte, time.Duration, int64) runner.Result {
 			t.Fatal("unsupported local body executed")
 			return runner.Result{}
 		}, []string{"--shell", shellName, "--no-shell-state", "--", "body"}, &out, &errOut)
-		if rc != exitUsage || !strings.Contains(errOut.String(), "remote Windows") {
+		if rc != exitUsage || !strings.Contains(errOut.String(), "remote run") {
 			t.Fatalf("rc=%d %s", rc, &errOut)
 		}
 	}
+}
+
+func TestNoShellStateUnixSkipsUnreadableSnapshots(t *testing.T) {
+	for _, platform := range []string{"linux", "darwin"} {
+		t.Run(platform, func(t *testing.T) {
+			root := t.TempDir()
+			t.Setenv("SSHAI_ROOT", root)
+			if err := session.SaveFacts(root, "unix", session.Facts{OS: platform}); err != nil {
+				t.Fatal(err)
+			}
+			files := []string{"test.json", "baseline.json"}
+			for _, name := range files {
+				if err := os.WriteFile(filepath.Join(root, "state", "unix", name), []byte(stateCanary), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			tr := &noStateTr{t: t}
+			var out, diag bytes.Buffer
+			rc := runWith(tr, []string{"--ctx", "test", "--no-shell-state", "unix", "--", "echo permitted"}, &out, &diag)
+			if rc != 0 || !strings.Contains(out.String(), "permitted") || diag.Len() != 0 {
+				t.Fatalf("rc=%d out=%q err=%q", rc, &out, &diag)
+			}
+			for _, name := range files {
+				data, err := os.ReadFile(filepath.Join(root, "state", "unix", name))
+				if err != nil || string(data) != stateCanary {
+					t.Fatalf("snapshot %s changed: %v", name, err)
+				}
+			}
+			if strings.Contains(tr.script, "env -0") || strings.Contains(tr.script, stateCanary) {
+				t.Fatal("snapshot captured or restored")
+			}
+		})
+	}
+}
+
+func TestNoShellStateMixedRemoteTargets(t *testing.T) {
 	for _, posix := range []bool{false, true} {
 		for _, cached := range []bool{false, true} {
 			t.Run(fmt.Sprintf("remote/%t/%t", posix, cached), func(t *testing.T) {
@@ -236,17 +276,22 @@ func TestNoShellStateUnsupportedPaths(t *testing.T) {
 				if posix {
 					args = append(args, "--posix-shell", "/bin/sh")
 				}
-				args = append(args, "linux01", "windows01", "--", "Write-Output 'permitted'")
+				args = append(args, "linux01", "windows01", "--", "echo permitted")
 				var out, errOut bytes.Buffer
-				if rc := runWith(tr, args, &out, &errOut); rc != exitUsage || !strings.Contains(errOut.String(), "requires remote Windows") {
+				if rc := runWith(tr, args, &out, &errOut); rc != 0 || !strings.Contains(out.String(), "hosts=2 ok=2") {
 					t.Fatalf("rc=%d %s", rc, &errOut)
 				}
 				wantProbes := 1
 				if cached {
 					wantProbes = 0
 				}
-				if linuxTr.execs != wantProbes || linuxTr.puts != 0 || winTr.execs != 1 {
-					t.Fatalf("unsupported dispatch linux=%+v win=%+v", linuxTr, winTr)
+				if linuxTr.execs != wantProbes+1 || linuxTr.puts != 0 || winTr.execs != 1 {
+					t.Fatalf("unexpected dispatch linux=%+v win=%+v", linuxTr, winTr)
+				}
+				for _, file := range []string{"default.json", "baseline.json"} {
+					if _, err := os.Stat(filepath.Join(root, "state", "linux01", file)); !os.IsNotExist(err) {
+						t.Fatalf("unexpected snapshot: %s (%v)", file, err)
+					}
 				}
 			})
 		}

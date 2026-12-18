@@ -2,6 +2,8 @@
 package artifact
 
 import (
+	"database/sql"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -90,8 +92,8 @@ func TestLastByKey(t *testing.T) {
 func TestGetUnknownAndPruned(t *testing.T) {
 	st, _ := OpenStore(t.TempDir())
 	defer st.Close()
-	if _, _, err := st.Get("a99"); err == nil {
-		t.Fatal("unknown id must error")
+	if _, _, err := st.Get("a99"); !errors.Is(err, sql.ErrNoRows) || err.Error() != "run a99: not found" {
+		t.Fatalf("unknown id: %v", err)
 	}
 	m, _ := st.Save(Meta{Host: "h", Ctx: "default", Ts: time.Now()}, "k", []byte("x"))
 	if _, err := st.DB.Exec(`UPDATE runs SET pruned=1 WHERE art_id=?`, m.ID); err != nil {

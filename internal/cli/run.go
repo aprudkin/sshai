@@ -64,7 +64,7 @@ type Opts struct {
 	Timeout          time.Duration
 	PowerShellHost   string // "" (default pwsh) | "pwsh" | "windows-powershell"
 	PosixShell       string // optional Linux shell path/token; empty keeps the bash default
-	NoShellState     bool   // remote Windows only: neither replay nor capture cwd/environment
+	NoShellState     bool   // neither replay nor capture cwd/environment
 }
 
 func (o Opts) shellStateMode() string {
@@ -106,8 +106,8 @@ var safeNameRe = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
 // validateHost keeps an SSH alias usable as exactly one local state-directory
 // component on every supported platform.
 func validateHost(host string) error {
-	if host == "." || host == ".." || !safeNameRe.MatchString(host) {
-		return fmt.Errorf("host %q must match %s and not be . or ..", host, safeNameRe.String())
+	if host == "." || host == ".." || strings.HasPrefix(host, "-") || !safeNameRe.MatchString(host) {
+		return fmt.Errorf("host %q must match %s, not start with '-' and not be . or ..", host, safeNameRe.String())
 	}
 	return nil
 }
@@ -184,13 +184,14 @@ func runArgsWithStore(args []string, stdout, stderr io.Writer, tr transport.Tran
 	powerShellHost := fs.String("powershell-host", "", `Windows interpreter: "pwsh" (default) or "windows-powershell"`)
 	acceptNewHostKey := fs.String("accept-new-host-key", "", "exact host alias allowed to add one previously unknown host key")
 	proxyJump := fs.String("proxy-jump", "", `one-invocation jump-route override: "none"`)
-	noShellState := fs.Bool("no-shell-state", false, "remote Windows only: disable cwd/environment replay and capture")
+	noShellState := fs.Bool("no-shell-state", false, "disable remote cwd/environment replay and capture")
+	parallel := fs.Int("parallel", 5, "maximum simultaneous host operations")
 	wantDelta := fs.Bool("delta", false, "print diff vs previous run of same (host, ctx, command)")
 	budget := fs.Int("budget", 0, "output budget in tokens (~bytes/4); default from config")
 	timeoutFlag := fs.Int("timeout", 0, "per-host probe, staging and execution budget in seconds; default from config")
 	ctxFlag := fs.String("ctx", "", `named state context; default $SSHAI_CTX or "default"`)
-	resultFormat := fs.String("result-format", "human", `output format: "human" (default) or "json"`)
-	resultOut := fs.String("result-out", "", `write the JSON envelope to FILE (requires --result-format=json)`)
+	resultFormat := fs.String("result-format", "human", `output format: "human" (default), "json" or "json-v2"`)
+	resultOut := fs.String("result-out", "", `write the JSON envelope to FILE (requires json or json-v2)`)
 	follow := fs.Bool("follow", false, "write live JSONL progress events to stderr")
 	followInterval := fs.Int("follow-interval", 10, "seconds between --follow heartbeat events (minimum 1)")
 
@@ -204,8 +205,12 @@ func runArgsWithStore(args []string, stdout, stderr io.Writer, tr transport.Tran
 			posixShellSet = true
 		}
 	})
-	if *resultFormat != "human" && *resultFormat != "json" {
-		fmt.Fprintf(stderr, "run: invalid --result-format=%q (want human or json)\n", *resultFormat)
+	if *parallel < 1 {
+		fmt.Fprintln(stderr, "run: --parallel must be at least 1")
+		return exitUsage
+	}
+	if *resultFormat != "human" && *resultFormat != "json" && *resultFormat != "json-v2" {
+		fmt.Fprintf(stderr, "run: invalid --result-format=%q (want human, json or json-v2)\n", *resultFormat)
 		return exitUsage
 	}
 	if *followInterval < 1 {
@@ -222,8 +227,8 @@ func runArgsWithStore(args []string, stdout, stderr io.Writer, tr transport.Tran
 		fmt.Fprintln(stderr, "run: --follow-interval requires --follow")
 		return exitUsage
 	}
-	if *resultOut != "" && *resultFormat != "json" {
-		fmt.Fprintln(stderr, "run: --result-out requires --result-format=json")
+	if *resultOut != "" && *resultFormat == "human" {
+		fmt.Fprintln(stderr, "run: --result-out requires --result-format=json or json-v2")
 		return exitUsage
 	}
 	if _, ok := powerShellExecutable(*powerShellHost); !ok {
@@ -294,6 +299,10 @@ func runArgsWithStore(args []string, stdout, stderr io.Writer, tr transport.Tran
 	var hosts []string
 	var command string
 	if fromFile {
+		if found {
+			fmt.Fprintln(stderr, "run: --body-file conflicts with the inline command form")
+			return exitUsage
+		}
 		hosts = rest
 	} else {
 		hosts = before
@@ -303,27 +312,25 @@ func runArgsWithStore(args []string, stdout, stderr io.Writer, tr transport.Tran
 			return exitUsage
 		}
 	}
+	seen := make(map[string]bool, len(hosts))
 	for _, host := range hosts {
 		if err := validateHost(host); err != nil {
 			fmt.Fprintf(stderr, "run: %v\n", err)
 			return exitUsage
 		}
+		if seen[host] {
+			fmt.Fprintf(stderr, "run: duplicate host alias %q\n", host)
+			return exitUsage
+		}
+		seen[host] = true
 	}
 	if *follow && len(hosts) != 1 {
 		fmt.Fprintln(stderr, "run: --follow supports exactly one host")
 		return exitUsage
 	}
-	if *acceptNewHostKey != "" {
-		matches := 0
-		for _, host := range hosts {
-			if host == *acceptNewHostKey {
-				matches++
-			}
-		}
-		if matches != 1 {
-			fmt.Fprintln(stderr, "run: --accept-new-host-key must name exactly one host alias in this invocation")
-			return exitUsage
-		}
+	if *acceptNewHostKey != "" && !seen[*acceptNewHostKey] {
+		fmt.Fprintln(stderr, "run: --accept-new-host-key must name exactly one host alias in this invocation")
+		return exitUsage
 	}
 
 	if fromFile {
@@ -395,7 +402,7 @@ func runArgsWithStore(args []string, stdout, stderr io.Writer, tr transport.Tran
 		deps.Follow = newFollowEmitter(stderr, hosts[0], marker, sentinel)
 		rc, outcomes = runInvocationFollow(deps, hostOpts, mode, stdout, stderr, time.Duration(*followInterval)*time.Second)
 	} else {
-		rc, outcomes = runInvocation(deps, hostOpts, mode, stdout, stderr)
+		rc, outcomes = runInvocation(deps, hostOpts, *parallel, mode, stdout, stderr)
 	}
 	ids := make([]string, len(outcomes))
 	for i, outcome := range outcomes {
@@ -418,52 +425,6 @@ func protectSet(ids ...string) map[string]bool {
 		}
 	}
 	return protect
-}
-
-// maybeGC runs gc opportunistically, at most once per `run` invocation —
-// called here once after every host in this invocation has already run
-// (never per host inside runInvocation) — when the artifact store's
-// total non-pruned size has grown past cfg.RetentionMaxBytes. The size
-// check itself is a single SUM(bytes) query rather than a filesystem walk:
-// the "cheap check" the task brief calls for. Pruning itself goes through
-// the same gcStore the `gc` command uses (misc.go), with the identical
-// cutoff computation (retentionCutoff) so an opportunistic run and an
-// explicit `sshai gc` agree on what counts as prunable.
-//
-// This is deliberately non-fatal: by the time this runs, the passport has
-// already been written to stdout and the exit code already decided, so a
-// gc failure here must never change either — only a stderr note, never
-// the return value.
-//
-// protect carries every artifact id this very invocation of `run` just
-// wrote (built by protectSet, above, from runInvocation's
-// return values) — one id for the single-host path, up to N for
-// fan-out. This call runs immediately after those Save(s), so every id
-// in protect is always among the newest live rows in the store at this
-// point; gcStore exempts all of them from BOTH its age and size passes
-// (see gcStore's own doc comment for why age too, not just size).
-// Without this, a misconfigured RetentionMaxBytes (or RetentionDays=0)
-// smaller than this very invocation's own output could delete the
-// artifact(s) whose ids this run's own passport(s) just printed
-// ("file=...") before a caller ever gets to read them back — and in
-// fan-out, ALL N of this invocation's artifacts need protecting, not
-// just one, since gcStore has no other way to single out "written by
-// this invocation" from "written a moment earlier by an unrelated one".
-func maybeGC(store *artifact.Store, cfg config.Config, stderr io.Writer, protect map[string]bool) {
-	if cfg.RetentionMaxBytes <= 0 {
-		return
-	}
-	var total int64
-	if err := store.DB.QueryRow(`SELECT COALESCE(SUM(bytes),0) FROM runs WHERE pruned=0`).Scan(&total); err != nil {
-		fmt.Fprintf(stderr, "run: gc size check: %v\n", err)
-		return
-	}
-	if total <= cfg.RetentionMaxBytes {
-		return
-	}
-	if _, _, err := gcStore(store, retentionCutoff(cfg.RetentionDays, time.Now()), cfg.RetentionMaxBytes, protect); err != nil {
-		fmt.Fprintf(stderr, "run: opportunistic gc: %v\n", err)
-	}
 }
 
 // fanoutBudget divides total evenly across n hosts (integer division),
@@ -504,16 +465,25 @@ func fanoutBudget(total, n int) int {
 // the "results collected by index — deterministic print order = argv
 // order" requirement. The controller writes every buffer to the real
 // stdout/stderr only after WaitGroup.Wait, strictly in argv order.
-func runInvocation(deps Deps, hostOpts []Opts, mode resultModeOptions, stdout, stderr io.Writer) (int, []RunOutcome) {
+func runInvocation(deps Deps, hostOpts []Opts, parallel int, mode resultModeOptions, stdout, stderr io.Writer) (int, []RunOutcome) {
 	n := len(hostOpts)
 	runs := make([]hostRunResult, n)
-
+	// Queue indexes, not live SSH processes. Each deadline starts inside runHost.
+	jobs := make(chan int)
 	var wg sync.WaitGroup
-	for i, opts := range hostOpts {
+	for range min(n, parallel) {
 		wg.Go(func() {
-			runs[i].outcome = runHost(deps, opts, &runs[i].stdout, &runs[i].stderr)
+			for i := range jobs {
+				r := &runs[i]
+				r.host = hostOpts[i].Host
+				r.outcome = runHost(deps, hostOpts[i], &r.stdout, &r.stderr)
+			}
 		})
 	}
+	for i := range hostOpts {
+		jobs <- i
+	}
+	close(jobs)
 	wg.Wait()
 
 	outcomes := make([]RunOutcome, n)
@@ -526,8 +496,9 @@ func runInvocation(deps Deps, hostOpts []Opts, mode resultModeOptions, stdout, s
 // runInvocationFollow keeps normal final rendering untouched while emitting its
 // ephemeral terminal event after persistence and before that rendering.
 func runInvocationFollow(deps Deps, hostOpts []Opts, mode resultModeOptions, stdout, stderr io.Writer, interval time.Duration) (int, []RunOutcome) {
+	deps.Follow.resultV2 = mode.format == "json-v2"
 	deps.Follow.setHeartbeatInterval(interval)
-	var r hostRunResult
+	r := hostRunResult{host: hostOpts[0].Host}
 	done := make(chan struct{})
 	go func() { r.outcome = runHost(deps, hostOpts[0], &r.stdout, &r.stderr); close(done) }()
 	var ticker *time.Ticker
@@ -727,7 +698,10 @@ func runHost(deps Deps, opts Opts, stdout, stderr io.Writer) RunOutcome {
 		fmt.Fprintf(stderr, "run: load facts for %s: %v\n", opts.Host, err)
 		return newInternalFailureOutcome(exitUsage)
 	}
-	if !ok {
+	// A forced Windows selection is evidence for that executable only.
+	// Re-probe a different selection before uploading any user script.
+	if !ok || (facts.OS == "windows" && ((opts.PowerShellHost == "" && facts.ExplicitOnly) ||
+		(opts.PowerShellHost != "" && facts.Shell != selectedPowerShell))) {
 		var remaining time.Duration
 		remaining, err = transport.Remaining(deadline)
 		if err == nil {
@@ -738,20 +712,16 @@ func runHost(deps Deps, opts Opts, stdout, stderr io.Writer) RunOutcome {
 				return handleSetupError(deps, opts, se, time.Since(start).Milliseconds(), stdout, stderr)
 			}
 			if te, isTE := asTransportError(err); isTE {
-				return handleTransportError(deps, opts, te, "probe", "not_started", time.Since(start).Milliseconds(), stdout, stderr)
+				return handleTransportError(deps, opts, te, "probe", "not_started", "", time.Since(start).Milliseconds(), stdout, stderr)
 			}
 			fmt.Fprintf(stderr, "run: probe %s: %v\n", opts.Host, err)
 			return newInternalFailureOutcome(exitUsage)
 		}
+		facts.ExplicitOnly = facts.OS == "windows" && opts.PowerShellHost != ""
 		if err := session.SaveFacts(root, opts.Host, facts); err != nil {
 			fmt.Fprintf(stderr, "run: save facts for %s: %v\n", opts.Host, err)
 			return newInternalFailureOutcome(exitUsage)
 		}
-	}
-
-	if opts.NoShellState && facts.OS != "windows" {
-		fmt.Fprintf(stderr, "run: --no-shell-state requires remote Windows; %s is not Windows\n", opts.Host)
-		return newInternalFailureOutcome(exitUsage)
 	}
 
 	var state shellStateLifecycle
@@ -768,11 +738,12 @@ func runHost(deps Deps, opts Opts, stdout, stderr io.Writer) RunOutcome {
 	}
 
 	var (
-		remoteExit int
-		truncated  bool
-		out        []byte
-		parsedSt   shell.State
-		parseOK    bool
+		interpreter string
+		remoteExit  int
+		truncated   bool
+		out         []byte
+		parsedSt    shell.State
+		parseOK     bool
 	)
 
 	if deps.Follow != nil {
@@ -798,8 +769,9 @@ func runHost(deps Deps, opts Opts, stdout, stderr io.Writer) RunOutcome {
 
 	if facts.OS == "windows" {
 		powerShell := facts.Shell
-		if opts.PowerShellHost != "" || powerShell == "" {
-			powerShell = selectedPowerShell
+		interpreter = powerShellHostPwsh
+		if powerShell == shell.WindowsPowerShellShell {
+			interpreter = powerShellHostWindowsPowerShell
 		}
 		marker := ""
 		if deps.Follow != nil {
@@ -812,6 +784,7 @@ func runHost(deps Deps, opts Opts, stdout, stderr io.Writer) RunOutcome {
 			script = shell.PwshScriptFollow(opts.Command, state.prior, state.restore, sentinel, marker)
 		}
 
+		script = shell.StagedPwshScript(script)
 		tmp, err := os.CreateTemp("", "sshai-*.ps1")
 		if err != nil {
 			fmt.Fprintf(stderr, "run: create temp script: %v\n", err)
@@ -828,26 +801,15 @@ func runHost(deps Deps, opts Opts, stdout, stderr io.Writer) RunOutcome {
 			return newInternalFailureOutcome(exitUsage)
 		}
 
-		// Slug the raw command, not the wrapped script: the wrapper embeds
-		// a fresh random sentinel every run, so slugging script would
-		// defeat BodySlug's own documented purpose (same body -> same
-		// remote filename, so re-running the same command overwrites its
-		// prior staged file instead of accumulating a new one in
-		// RemoteDir on every single call).
-		slug := shell.BodySlug([]byte(opts.Command))
-		if opts.NoShellState {
-			// A concurrent stateful invocation must not overwrite this wrapper
-			// between upload and exec. Preserve historical stateful filenames.
-			slug += "-no-shell-state"
-		}
-		remotePath := shell.RemoteDir + "/" + slug + ".ps1"
+		// Concurrent runs of the same body have distinct state and framing.
+		remotePath := shell.RemoteDir + "/" + shell.NewSentinel() + ".ps1"
 		remaining, err := transport.Remaining(deadline)
 		if err == nil {
 			err = deps.Tr.Put(opts.Host, tmp.Name(), remotePath, remaining)
 		}
 		if err != nil {
 			if te, isTE := asTransportError(err); isTE {
-				return handleTransportError(deps, opts, te, "stage", "not_started", time.Since(start).Milliseconds(), stdout, stderr)
+				return handleTransportError(deps, opts, te, "stage", "not_started", interpreter, time.Since(start).Milliseconds(), stdout, stderr)
 			}
 			fmt.Fprintf(stderr, "run: put script to %s: %v\n", opts.Host, err)
 			return newInternalFailureOutcome(exitUsage)
@@ -857,7 +819,7 @@ func runHost(deps Deps, opts Opts, stdout, stderr io.Writer) RunOutcome {
 		res, err := exec(invocation, nil)
 		if err != nil {
 			if te, isTE := asTransportError(err); isTE {
-				return handleTransportError(deps, opts, te, "exec", remoteCompletion, time.Since(start).Milliseconds(), stdout, stderr)
+				return handleTransportError(deps, opts, te, "exec", remoteCompletion, interpreter, time.Since(start).Milliseconds(), stdout, stderr)
 			}
 			fmt.Fprintf(stderr, "run: exec on %s: %v\n", opts.Host, err)
 			return newInternalFailureOutcome(exitUsage)
@@ -876,21 +838,32 @@ func runHost(deps Deps, opts Opts, stdout, stderr io.Writer) RunOutcome {
 		if deps.Follow != nil {
 			marker = deps.Follow.marker
 		}
-		wrapped := shell.BashWrapFollow(opts.Command, state.prior, state.restore, sentinel, marker)
+		var wrapped []byte
+		if opts.NoShellState {
+			wrapped = shell.BashWrapNoState(opts.Command, sentinel, marker)
+		} else {
+			wrapped = shell.BashWrapFollow(opts.Command, state.prior, state.restore, sentinel, marker)
+		}
+		interpreter = "bash"
 		invocation := "bash -s"
 		if opts.PosixShell != "" {
+			interpreter = opts.PosixShell
 			invocation = shell.POSIXShellInvocation(opts.PosixShell)
 		}
 		res, err := exec(invocation, wrapped)
 		if err != nil {
 			if te, isTE := asTransportError(err); isTE {
-				return handleTransportError(deps, opts, te, "exec", remoteCompletion, time.Since(start).Milliseconds(), stdout, stderr)
+				return handleTransportError(deps, opts, te, "exec", remoteCompletion, interpreter, time.Since(start).Milliseconds(), stdout, stderr)
 			}
 			fmt.Fprintf(stderr, "run: exec on %s: %v\n", opts.Host, err)
 			return newInternalFailureOutcome(exitUsage)
 		}
 		remoteExit, truncated = res.ExitCode, res.Truncated
-		out, parsedSt, parseOK = shell.BashParse(res.Output, sentinel)
+		if opts.NoShellState {
+			out = shell.BashParseNoState(res.Output, sentinel)
+		} else {
+			out, parsedSt, parseOK = shell.BashParse(res.Output, sentinel)
+		}
 		if deps.Follow != nil {
 			out = stripFollowMarker(out, deps.Follow.marker)
 		}
@@ -898,7 +871,7 @@ func runHost(deps Deps, opts Opts, stdout, stderr io.Writer) RunOutcome {
 
 	durationMs := time.Since(start).Milliseconds()
 
-	if !opts.NoShellState && parseOK {
+	if !opts.NoShellState && !truncated && parseOK {
 		state.save(parsedSt, stderr)
 	}
 
@@ -908,7 +881,7 @@ func runHost(deps Deps, opts Opts, stdout, stderr io.Writer) RunOutcome {
 	meta := artifact.Meta{
 		Host: opts.Host, Ctx: opts.Ctx, Command: deltaKeyCommand(opts),
 		ShellStateMode: opts.shellStateMode(),
-		Exit:           remoteExit, DurationMs: durationMs, Truncated: truncated,
+		Interpreter:    interpreter, Exit: remoteExit, DurationMs: durationMs, Truncated: truncated,
 		AcceptedHostKeyAlgorithm:   acceptedHostKeyAlgorithm,
 		AcceptedHostKeyFingerprint: acceptedHostKeyFingerprint,
 		Ts:                         time.Now(),
@@ -959,7 +932,7 @@ func handleSetupError(deps Deps, opts Opts, setupErr *session.RemoteSetupError, 
 // never persisted or rendered. Meta.Exit stays 0, distinguished by TransportErr.
 // A Save failure remains an unsaved internal outcome: absence of evidence on
 // that outcome must not be interpreted as proof of remote non-execution.
-func handleTransportError(deps Deps, opts Opts, te *transport.TransportError, phase, completion string, durationMs int64, stdout, stderr io.Writer) RunOutcome {
+func handleTransportError(deps Deps, opts Opts, te *transport.TransportError, phase, completion, interpreter string, durationMs int64, stdout, stderr io.Writer) RunOutcome {
 	root := deps.Store.Root
 
 	diagnostic := te.Diagnostic()
@@ -969,7 +942,7 @@ func handleTransportError(deps Deps, opts Opts, te *transport.TransportError, ph
 		Host: opts.Host, Ctx: opts.Ctx, Command: deltaKeyCommand(opts),
 		ShellStateMode: opts.shellStateMode(),
 		TransportErr:   te.Reason, TransportDiagnostic: diagnostic, DurationMs: durationMs, Ts: time.Now(),
-		FailurePhase: phase, RemoteCompletion: completion,
+		FailurePhase: phase, RemoteCompletion: completion, Interpreter: interpreter,
 		AcceptedHostKeyAlgorithm:   acceptedHostKeyAlgorithm,
 		AcceptedHostKeyFingerprint: acceptedHostKeyFingerprint,
 	}

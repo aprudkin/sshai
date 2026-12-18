@@ -24,11 +24,12 @@ func TestHelpDefaultListsEverySubcommandUnderTokenBudget(t *testing.T) {
 	for _, summaryPrefix := range []string{
 		"  run [flags] ",
 		"  local [flags] ",
+		"  verify <id> ",
 		"  q [--budget N] ",
 		"  diff [--budget N] ",
 		"  log [--host H] ",
 		"  hosts ",
-		"  gc ",
+		"  gc [--dry-run] ",
 		"  help [command] ",
 	} {
 		if !strings.Contains(s, summaryPrefix) {
@@ -51,7 +52,7 @@ func TestHelpRunShowsFullFlagReference(t *testing.T) {
 		t.Fatalf("rc=%d stderr=%s", rc, errB.String())
 	}
 	s := out.String()
-	for _, flag := range []string{"--body-file", "--posix-shell", "--powershell-host", "--no-shell-state", "--accept-new-host-key", "--proxy-jump", "--delta", "--budget", "--timeout", "--ctx", "--result-format", "--result-out", "--follow", "--follow-interval"} {
+	for _, flag := range []string{"--body-file", "--posix-shell", "--powershell-host", "--no-shell-state", "--parallel", "--accept-new-host-key", "--proxy-jump", "--delta", "--budget", "--timeout", "--ctx", "--result-format", "--result-out", "--follow", "--follow-interval"} {
 		if !strings.Contains(s, flag) {
 			t.Fatalf("help run missing flag %q: %q", flag, s)
 		}
@@ -63,6 +64,8 @@ func TestHelpRunShowsFullFlagReference(t *testing.T) {
 		"/bin/ash",
 		"Bash remains the default when omitted",
 		"Windows hosts are unaffected",
+		"schema_version=v1",
+		"schema_version=v2",
 	} {
 		if !strings.Contains(s, want) {
 			t.Fatalf("help run missing accuracy qualifier %q: %q", want, s)
@@ -95,10 +98,10 @@ func TestHelpRunExplainsFailureEvidence(t *testing.T) {
 
 func TestHelpNoShellStateContract(t *testing.T) {
 	for topic, wants := range map[string][]string{
-		"run":   {"--no-shell-state", "remote Windows only", "PowerShell 7 or 5.1", "not a capture opt-out", "still inherits", "shell_state_mode", "confirmed no-state history", "Old records", "Artifact gc does not purge"},
+		"run":   {"--no-shell-state", "Linux (Bash or POSIX) and Windows (PowerShell 7 or 5.1)", "not a capture opt-out", "still inherits", "shell_state_mode"},
 		"local": {"--no-shell-state and --follow are rejected"},
 		"diff":  {"different or unknown modes", "never proof of no-state"},
-		"gc":    {"not a complete purge", "shell-state/baseline snapshots", "remote staged files"},
+		"gc":    {"not a complete", "shell-state/baseline snapshots", "staged files"},
 	} {
 		var out, errOut bytes.Buffer
 		if rc := Help([]string{topic}, &out, &errOut); rc != 0 {
@@ -147,9 +150,11 @@ func TestHelpQExplainsFinalArtifactPathArgument(t *testing.T) {
 
 func TestHelpFlaggedSubcommandsDocumentEveryFlag(t *testing.T) {
 	for topic, flags := range map[string][]string{
-		"q":    {"--budget"},
-		"diff": {"--budget"},
-		"log":  {"--host", "--since", "--grep", "--limit"},
+		"verify": {"--host", "--json"},
+		"q":      {"--budget"},
+		"diff":   {"--budget"},
+		"log":    {"--host", "--since", "--grep", "--limit"},
+		"gc":     {"--dry-run"},
 	} {
 		var out, errB bytes.Buffer
 		if rc := Help([]string{topic}, &out, &errB); rc != 0 {

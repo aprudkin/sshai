@@ -88,3 +88,33 @@ func RenderResult(root string, metas []Meta, summary Summary, batchID string) []
 	}
 	return b
 }
+
+// SummaryV2 adds a count of unsaved internal failures, a subset of Failed.
+type SummaryV2 struct {
+	Summary
+	InternalErrors int `json:"internal_errors,omitempty"`
+}
+
+// ResultEntryV2 carries an outcome for one target. A nil ResultEntry omits
+// all artifact fields; a nil Exit means no command exit code is known.
+type ResultEntryV2 struct {
+	*ResultEntry
+	Host             string `json:"host"`
+	Status           string `json:"status"`
+	Interpreter      string `json:"interpreter"`
+	Exit             *int   `json:"exit"`
+	Command          string `json:"command,omitempty"`
+	RemoteCompletion string `json:"remote_completion,omitempty"`
+}
+
+// RenderResultV2 serializes the outcomes in target order, without a newline.
+func RenderResultV2(runs []ResultEntryV2, summary SummaryV2, batchID string) []byte {
+	env := struct {
+		SchemaVersion string          `json:"schema_version"`
+		BatchID       string          `json:"batch_id"`
+		Summary       SummaryV2       `json:"summary"`
+		Runs          []ResultEntryV2 `json:"runs"`
+	}{"v2", batchID, summary, runs}
+	b, _ := json.Marshal(env)
+	return b
+}

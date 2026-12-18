@@ -31,7 +31,7 @@ func finalizationFixture(t *testing.T, subcommand string) (*artifact.Store, runF
 	return store, runFinalization{
 		meta: artifact.Meta{
 			Host: host, Ctx: "context-a", Command: "echo report",
-			ShellStateMode: artifact.ShellStateStateful, DurationMs: 23,
+			ShellStateMode: artifact.ShellStateStateful, Interpreter: "bash", DurationMs: 23,
 			Ts: time.Now().Add(-time.Minute).UTC().Truncate(time.Second),
 		},
 		output: []byte("report\n"), budget: 500, subcommand: subcommand,
@@ -95,13 +95,13 @@ func readFinalizationAudit(t *testing.T, store *artifact.Store) runlog.AuditEntr
 
 func TestFinalizeRunPresentation(t *testing.T) {
 	for _, subcommand := range []string{"run", "local"} {
-		for _, scenario := range []string{"delta-disabled", "first-delta", "unchanged", "changed", "bounded-preview", "bounded-delta", "binary-predecessor", "binary-first", "empty", "nul-at-8191", "nul-at-8192"} {
+		for _, scenario := range []string{"delta-disabled", "first-delta", "unchanged", "changed", "bounded-preview", "bounded-delta", "binary-current-with-predecessor", "binary-first", "empty", "nul-at-8191", "nul-at-8192"} {
 			t.Run(subcommand+"/"+scenario, func(t *testing.T) {
 				store, input := finalizationFixture(t, subcommand)
 				input.delta = scenario != "delta-disabled" && scenario != "bounded-preview" && scenario != "empty" && !strings.HasPrefix(scenario, "nul-")
-				havePrev := scenario == "unchanged" || scenario == "changed" || scenario == "bounded-delta" || scenario == "binary-predecessor" || scenario == "delta-disabled"
+				havePrev := scenario == "unchanged" || scenario == "changed" || scenario == "bounded-delta"
 				var prev artifact.Meta
-				if havePrev {
+				if havePrev || scenario == "binary-current-with-predecessor" || scenario == "delta-disabled" {
 					prev = seedFinalization(t, store, input.meta, input.output)
 				}
 				switch scenario {
@@ -110,7 +110,7 @@ func TestFinalizeRunPresentation(t *testing.T) {
 				case "bounded-preview", "bounded-delta":
 					input.budget = 2
 					input.output = bytes.Repeat([]byte("retained line\n"), 40)
-				case "binary-predecessor", "binary-first":
+				case "binary-current-with-predecessor", "binary-first":
 					input.output = []byte("bin\x00ary\n")
 				case "empty":
 					input.output = nil
@@ -173,7 +173,7 @@ func TestFinalizeRunPresentation(t *testing.T) {
 
 func TestFinalizeRunPredecessorSelection(t *testing.T) {
 	for _, mode := range []string{artifact.ShellStateStateful, artifact.ShellStateNone} {
-		for _, scenario := range []string{"matching", "legacy-only", "other-host", "other-context", "other-command", "body-hash"} {
+		for _, scenario := range []string{"matching", "legacy-only", "other-host", "other-context", "other-command", "quoted-whitespace", "body-hash", "other-interpreter", "unknown-interpreter", "nonzero", "truncated", "binary", "transport-error", "setup-error", "local-error", "pruned"} {
 			t.Run(mode+"/"+scenario, func(t *testing.T) {
 				store, input := finalizationFixture(t, "run")
 				input.meta.ShellStateMode, input.delta = mode, true
@@ -181,14 +181,15 @@ func TestFinalizeRunPredecessorSelection(t *testing.T) {
 					input.bodySHA256 = sha256Hex("synthetic body\n")
 					input.meta.Command = "body:" + input.bodySHA256[:16]
 					input.commandPreview = input.meta.Command
+				} else if scenario == "quoted-whitespace" {
+					input.meta.Command = "echo 'two  spaces'"
 				}
 				previous := input.meta
 				if scenario == "legacy-only" {
 					previous.ShellStateMode = ""
 				}
 				base := seedFinalization(t, store, previous, input.output)
-				// A newer record must not steal a predecessor across any key or
-				// mode dimension, including legacy records for no-state runs.
+				// A newer ineligible record must not hide an older eligible base.
 				other := input.meta
 				switch scenario {
 				case "other-host":
@@ -197,18 +198,42 @@ func TestFinalizeRunPredecessorSelection(t *testing.T) {
 					other.Ctx = "context-b"
 				case "other-command", "body-hash":
 					other.Command = "echo different"
+				case "quoted-whitespace":
+					other.Command = "echo 'two spaces'"
+				case "other-interpreter":
+					other.Interpreter = "/bin/dash"
+				case "unknown-interpreter":
+					other.Interpreter = ""
+				case "nonzero":
+					other.Exit = 1
+				case "truncated":
+					other.Truncated = true
+				case "binary":
+					other.Binary = true
+				case "transport-error":
+					other.TransportErr = "ssh"
+				case "setup-error":
+					other.SetupErr = "windows-shell"
+				case "local-error":
+					other.LocalError = "capture"
+				case "pruned":
 				default:
 					other.ShellStateMode = artifact.ShellStateNone
 					if mode == artifact.ShellStateNone {
 						other.ShellStateMode = artifact.ShellStateStateful
 					}
 				}
-				seedFinalization(t, store, other, []byte("not the predecessor\n"))
+				newer := seedFinalization(t, store, other, []byte("not the predecessor\n"))
+				if scenario == "pruned" {
+					if _, err := store.DB.Exec(`UPDATE runs SET pruned=1 WHERE art_id=?`, newer.ID); err != nil {
+						t.Fatal(err)
+					}
+				}
 				var out, errOut bytes.Buffer
 				outcome := finalizeRun(store, input, &out, &errOut)
 				meta := checkFinalizationSaved(t, store, outcome, input)
 				wantBase := base.ID
-				if scenario == "legacy-only" && mode == artifact.ShellStateNone {
+				if scenario == "legacy-only" {
 					wantBase = ""
 				}
 				if meta.DeltaBase != wantBase || errOut.Len() != 0 {
@@ -282,7 +307,7 @@ func TestFinalizeRunFailures(t *testing.T) {
 				}
 				meta := checkFinalizationSaved(t, store, outcome, input)
 				wantBase := prev.ID
-				if failure == "lookup" {
+				if failure == "lookup" || failure == "binary-missing-body" {
 					wantBase = ""
 				}
 				if meta.DeltaBase != wantBase || outcome.Kind() != runOutcomeSuccess {
@@ -290,7 +315,7 @@ func TestFinalizeRunFailures(t *testing.T) {
 				}
 				if failure != "audit" {
 					want := artifact.RenderPassport(meta, filepath.Join(store.Root, "art", meta.ID), input.output, input.budget)
-					if failure == "lookup" {
+					if wantBase == "" {
 						want += "\ndelta: no previous run for this key"
 					}
 					if out.String() != want+"\n" {
@@ -344,14 +369,35 @@ func TestFinalizeRunSaveOutputAuditOrdering(t *testing.T) {
 }
 
 func TestFinalizeRunLocalResults(t *testing.T) {
-	for _, failure := range []string{"", "nonzero", "start", "timeout", "output-limit", "capture"} {
+	for _, failure := range []string{"", "nonzero", "start", "timeout", "output-limit", "capture", "truncated", "unknown-mode", "unknown-interpreter"} {
 		t.Run(fmt.Sprintf("result=%s", failure), func(t *testing.T) {
 			store, input := finalizationFixture(t, "local")
+			input.delta = true
+			prev := input.meta
+			wantBase := ""
+			switch failure {
+			case "unknown-mode":
+				prev.ShellStateMode = ""
+			case "unknown-interpreter":
+				prev.Interpreter = ""
+			}
+			base := seedFinalization(t, store, prev, input.output)
+			if failure == "" {
+				wantBase = base.ID
+			}
 			wantKind, wantExit := runOutcomeSuccess, 0
-			if failure == "nonzero" {
+			switch failure {
+			case "":
+			case "unknown-mode":
+				input.meta.ShellStateMode = ""
+			case "unknown-interpreter":
+				input.meta.Interpreter = ""
+			case "truncated":
+				input.meta.Truncated = true
+			case "nonzero":
 				input.meta.Exit = 7
 				wantKind, wantExit = runOutcomeRemoteNonZero, 7
-			} else if failure != "" {
+			default:
 				input.meta.LocalError = failure
 				input.meta.Truncated = failure == "output-limit"
 				input.output = []byte("partial output")
@@ -359,7 +405,10 @@ func TestFinalizeRunLocalResults(t *testing.T) {
 			}
 			var out, errOut bytes.Buffer
 			outcome := finalizeRun(store, input, &out, &errOut)
-			checkFinalizationSaved(t, store, outcome, input)
+			meta := checkFinalizationSaved(t, store, outcome, input)
+			if meta.DeltaBase != wantBase || strings.Contains(out.String(), "no change since ") != (wantBase != "") {
+				t.Fatalf("DeltaBase=%q, want %q; stdout=%q", meta.DeltaBase, wantBase, out.String())
+			}
 			entry := readFinalizationAudit(t, store)
 			if outcome.Kind() != wantKind || outcome.ExitCode() != wantExit || entry.LocalError != input.meta.LocalError || entry.Exit != input.meta.Exit || entry.TransportErr != "" || errOut.Len() != 0 {
 				t.Fatalf("outcome=%+v audit=%+v stderr=%q", outcome, entry, errOut.String())

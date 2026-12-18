@@ -2,9 +2,13 @@
 package cli
 
 import (
+	"context"
+	"database/sql"
+	"database/sql/driver"
 	"flag"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -247,26 +251,25 @@ func sshConfigHosts() ([]string, error) {
 
 // ---- gc ----
 
-// tmpOrphanAge is how old a Store.Save ".tmp" file (see writeArtifactFile
-// in internal/artifact/store.go: write-to-tmp, then rename) must be
-// before gc treats it as orphaned by a crashed Save rather than a
-// concurrent Save's own in-flight write. A normal Save's tmp file exists
-// only for the duration of one os.WriteFile call — sub-second — so this
-// margin is deliberately generous: it must never be mistaken for, and
-// race, a real writer.
-const tmpOrphanAge = 10 * time.Minute
+const (
+	tmpOrphanAge = 10 * time.Minute
 
-// Gc implements `sshai gc`: prunes artifacts past config's retention
-// policy (age and size cap) plus any orphaned Save .tmp file, and reports
-// what was freed.
+	// Readers already treat every nonzero pruned value as unavailable. Commit
+	// this retry marker before unlinking, so failures or crashes cannot leave
+	// missing data on a row still advertised as live. Finalized rows use 1.
+	pendingPrune = 2
+)
+
+// Gc implements `sshai gc [--dry-run]`.
 func Gc(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("gc", flag.ContinueOnError)
 	fs.SetOutput(stderr)
+	dryRun := fs.Bool("dry-run", false, "report candidates without deleting or marking them")
 	if err := fs.Parse(args); err != nil {
 		return exitUsage
 	}
 	if fs.NArg() != 0 {
-		fmt.Fprintln(stderr, "gc: usage: sshai gc")
+		fmt.Fprintln(stderr, "gc: usage: sshai gc [--dry-run]")
 		return exitUsage
 	}
 
@@ -275,211 +278,412 @@ func Gc(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "gc: load config: %v\n", err)
 		return exitUsage
 	}
-	store, err := artifact.OpenStore(cfg.Root)
+	var store *artifact.Store
+	if *dryRun {
+		store, err = openGCPreview(cfg.Root)
+	} else {
+		store, err = artifact.OpenStore(cfg.Root)
+	}
 	if err != nil {
 		fmt.Fprintf(stderr, "gc: open store: %v\n", err)
 		return exitUsage
 	}
-	defer store.Close()
+	if store.DB != nil {
+		defer store.Close()
+	}
 
-	// Standalone `sshai gc` protects nothing: a user invoking it explicitly
-	// gets the brief's literal contract, "oldest first until under", with
-	// no exemptions — unlike run.go's opportunistic maybeGC call, which
-	// passes the ids this very invocation just wrote (see gcStore's and
-	// maybeGC's doc comments for why that call needs a non-empty set and
-	// this one deliberately does not).
-	pruned, freed, err := gcStore(store, retentionCutoff(cfg.RetentionDays, time.Now()), cfg.RetentionMaxBytes, nil)
+	pruned, freed, err := gcStore(store, retentionCutoff(cfg.RetentionDays, time.Now()), cfg.RetentionMaxBytes, nil,
+		gcOptions{dryRun: *dryRun, cleanTmp: true})
 	if err != nil {
 		fmt.Fprintf(stderr, "gc: %v\n", err)
 		return exitUsage
 	}
-
-	fmt.Fprintf(stdout, "pruned %d artifacts, freed %s\n", pruned, artifact.HumanBytes(freed))
+	if *dryRun {
+		fmt.Fprintf(stdout, "would prune %d artifacts, free %s\n", pruned, artifact.HumanBytes(freed))
+	} else {
+		fmt.Fprintf(stdout, "pruned %d artifacts, freed %s\n", pruned, artifact.HumanBytes(freed))
+	}
 	return 0
 }
 
-// retentionCutoff turns a RetentionDays value into an absolute cutoff
-// relative to now. Shared by Gc and run.go's opportunistic maybeGC call so
-// both compute the same cutoff the same way.
+// Preview must not initialize a missing index or migrate an existing one.
+func openGCPreview(root string) (*artifact.Store, error) {
+	store := &artifact.Store{Root: root}
+	info, err := os.Lstat(root)
+	if os.IsNotExist(err) {
+		return store, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !info.IsDir() {
+		return nil, fmt.Errorf("refuse non-directory store root %s", root)
+	}
+	dbPath, err := filepath.Abs(filepath.Join(root, "db.sqlite"))
+	if err != nil {
+		return nil, err
+	}
+	info, err = os.Lstat(dbPath)
+	if os.IsNotExist(err) {
+		return store, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("refuse non-regular database %s", dbPath)
+	}
+	dbPath = filepath.ToSlash(dbPath)
+	if !strings.HasPrefix(dbPath, "/") {
+		dbPath = "/" + dbPath
+	}
+	dsn := url.URL{Scheme: "file", Path: dbPath, RawQuery: "mode=ro&_pragma=busy_timeout(5000)"}
+	store.DB, err = sql.Open("sqlite", dsn.String())
+	return store, err
+}
+
 func retentionCutoff(retentionDays int, now time.Time) time.Time {
 	return now.AddDate(0, 0, -retentionDays)
 }
 
-// gcStore prunes artifact files for rows whose ts is before cutoff (a
-// zero cutoff disables age-based pruning entirely — Search's own "no
-// lower bound" convention), OR — evaluated afterward, against whatever
-// remains — whose total size still exceeds maxBytes (maxBytes <= 0
-// disables the size cap), removed oldest-first until under — except any
-// row whose id is a key in protect (nil/empty is valid and protects
-// nothing: reading a missing key from a nil map is safe in Go). A
-// protected row is exempt from BOTH passes, not just the size-based one:
-// deliberately so, rather than protecting only against the size cap —
-// see maybeGC's doc comment in run.go for the scenario (a
-// RetentionDays=0 misconfiguration) that a size-only exemption would
-// still miss. protect is how run.go's opportunistic maybeGC call keeps
-// itself from pruning the artifact(s) it just wrote; standalone `sshai
-// gc` (Gc, above) always passes nil, restoring the literal "oldest first
-// until under, no exceptions" contract for the explicit command. Rows are
-// never deleted, only their artifact file is removed and pruned set to
-// 1, keeping the row for audit history — the same contract Store.Get's
-// ErrPruned already documents (see store.go's Get). It also removes
-// orphaned Save .tmp files older than tmpOrphanAge (see that constant's
-// doc comment), counting their freed bytes into the same total.
-func gcStore(store *artifact.Store, cutoff time.Time, maxBytes int64, protect map[string]bool) (pruned int, freed int64, err error) {
-	// Ordered by ts (not id): both pruning passes below are age-based —
-	// pass 1 directly, pass 2 ("oldest first") too — so this must be the
-	// same clock pass 1 already compares against cutoff on, not
-	// insertion order. The two normally coincide (Save always stamps
-	// Ts=time.Now()), but nothing guarantees it — a manually-adjusted or
-	// backdated row must still be treated as old by size-based pruning
-	// too. id is the tiebreaker for rows sharing a timestamp. Lexical
-	// ordering on the ts column is safe because Store.Save always writes
-	// it as m.Ts.UTC().Format(time.RFC3339) — fixed-width and always
-	// "Z"-suffixed — so lexical order equals chronological order for
-	// every row this codebase's own writer ever produces.
-	rows, err := store.DB.Query(`SELECT art_id, ts, bytes FROM runs WHERE pruned=0 ORDER BY ts ASC, id ASC`)
+// maybeGC is non-fatal and runs after all artifact saves for an invocation.
+// A cheap index query handles the normal case, including age below the size
+// cap. The automatic path never scans the artifact directory for temp files.
+func maybeGC(store *artifact.Store, cfg config.Config, stderr io.Writer, protect map[string]bool) {
+	cutoff := retentionCutoff(cfg.RetentionDays, time.Now())
+	var total int64
+	var oldest sql.NullString
+	var status int
+	err := store.DB.QueryRow(`SELECT COALESCE(SUM(bytes) FILTER (WHERE pruned=0),0),
+		MIN(ts) FILTER (WHERE pruned=0), COALESCE(MAX(pruned),0)
+		FROM runs WHERE pruned IN (0,?)`, pendingPrune).Scan(&total, &oldest, &status)
 	if err != nil {
-		return 0, 0, fmt.Errorf("gc: query runs: %w", err)
+		fmt.Fprintf(stderr, "run: gc eligibility check: %v\n", err)
+		return
 	}
+	if status != pendingPrune && (cfg.RetentionMaxBytes <= 0 || total <= cfg.RetentionMaxBytes) {
+		if !oldest.Valid {
+			return
+		}
+		ts, err := time.Parse(time.RFC3339, oldest.String)
+		if err != nil {
+			fmt.Fprintf(stderr, "run: gc eligibility check: %v\n", err)
+			return
+		}
+		if !ts.Before(cutoff) {
+			return
+		}
+	}
+	if _, _, err := gcStore(store, cutoff, cfg.RetentionMaxBytes, protect, gcOptions{}); err != nil {
+		fmt.Fprintf(stderr, "run: opportunistic gc: %v\n", err)
+	}
+}
 
-	type candidate struct {
-		id    string
-		ts    time.Time
-		bytes int64
+type gcOptions struct {
+	dryRun   bool
+	cleanTmp bool
+}
+
+type gcCandidate struct {
+	id      string
+	bytes   int64
+	old     bool
+	pending bool
+}
+
+// gcPlan subtracts expired artifacts first, then fits the remaining artifacts
+// under the cap, oldest first. Protected IDs count toward the cap but are
+// never selected. Store timestamps are canonical UTC RFC3339, so SQL's order
+// is chronological, with rowid breaking ties.
+func gcPlan(ctx context.Context, conn *sql.Conn, cutoff time.Time, maxBytes int64, protect map[string]bool) ([]gcCandidate, error) {
+	rows, err := conn.QueryContext(ctx, `SELECT id, art_id, ts, bytes, pruned<>0
+		FROM runs WHERE pruned IN (0,?) ORDER BY ts, id`, pendingPrune)
+	if err != nil {
+		return nil, fmt.Errorf("query runs: %w", err)
 	}
-	var all []candidate
+	defer rows.Close()
+	var all []gcCandidate
+	var remaining int64
 	for rows.Next() {
-		var c candidate
-		var tsStr string
-		if scanErr := rows.Scan(&c.id, &tsStr, &c.bytes); scanErr != nil {
-			_ = rows.Close()
-			return 0, 0, fmt.Errorf("gc: scan run: %w", scanErr)
+		var c gcCandidate
+		var rowID int64
+		var ts string
+		if err := rows.Scan(&rowID, &c.id, &ts, &c.bytes, &c.pending); err != nil {
+			return nil, fmt.Errorf("scan run: %w", err)
 		}
-		ts, parseErr := time.Parse(time.RFC3339, tsStr)
-		if parseErr != nil {
-			_ = rows.Close()
-			return 0, 0, fmt.Errorf("gc: parse ts: %w", parseErr)
+		if rowID <= 0 || c.id != "a"+strconv.FormatInt(rowID, 10) || c.bytes < 0 {
+			return nil, fmt.Errorf("invalid artifact metadata for run %d", rowID)
 		}
-		c.ts = ts
+		if !c.pending {
+			if !cutoff.IsZero() {
+				t, err := time.Parse(time.RFC3339, ts)
+				if err != nil {
+					return nil, fmt.Errorf("parse timestamp for %s: %w", c.id, err)
+				}
+				c.old = t.Before(cutoff)
+			}
+			if !c.old || protect[c.id] {
+				remaining += c.bytes
+			}
+		}
 		all = append(all, c)
 	}
-	rowsErr := rows.Err()
-	_ = rows.Close()
-	if rowsErr != nil {
-		return 0, 0, fmt.Errorf("gc: query runs: %w", rowsErr)
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("query runs: %w", err)
 	}
 
-	// Pass 1: age. Rows older than cutoff are pruned unconditionally,
-	// except a protected row, which counts toward remaining (pass 2's
-	// input) exactly like any other live row but is never itself pruned.
-	toPrune := make(map[string]bool)
-	var remaining int64
+	plan := all[:0]
 	for _, c := range all {
 		if protect[c.id] {
-			remaining += c.bytes
 			continue
 		}
-		if !cutoff.IsZero() && c.ts.Before(cutoff) {
-			toPrune[c.id] = true
-			continue
-		}
-		remaining += c.bytes
-	}
-
-	// Pass 2: size cap, oldest-first, only over whatever pass 1 left
-	// standing, protected rows excepted. This can leave the store over
-	// maxBytes when every unprotected row has already been pruned and
-	// only protected ones remain — an accepted trade-off (size-based
-	// pruning is a best-effort cap, not a hard guarantee) rather than a
-	// bug: see gcStore's own doc comment on why protect exists at all.
-	if maxBytes > 0 && remaining > maxBytes {
-		for _, c := range all {
-			if toPrune[c.id] || protect[c.id] || remaining <= maxBytes {
-				continue
-			}
-			toPrune[c.id] = true
+		if c.old || c.pending {
+			plan = append(plan, c)
+		} else if maxBytes > 0 && remaining > maxBytes {
+			plan = append(plan, c)
 			remaining -= c.bytes
 		}
 	}
-
-	for _, c := range all {
-		if !toPrune[c.id] {
-			continue
-		}
-		path := filepath.Join(store.Root, "art", c.id)
-		if rmErr := os.Remove(path); rmErr != nil && !os.IsNotExist(rmErr) {
-			return pruned, freed, fmt.Errorf("gc: remove artifact %s: %w", c.id, rmErr)
-		}
-		if _, execErr := store.DB.Exec(`UPDATE runs SET pruned=1 WHERE art_id=?`, c.id); execErr != nil {
-			return pruned, freed, fmt.Errorf("gc: mark %s pruned: %w", c.id, execErr)
-		}
-		pruned++
-		freed += c.bytes
-	}
-
-	tmpFreed, tmpErr := cleanOrphanedTmp(store.Root)
-	freed += tmpFreed
-	if tmpErr != nil {
-		return pruned, freed, fmt.Errorf("gc: clean orphaned tmp files: %w", tmpErr)
-	}
-
-	return pruned, freed, nil
+	return plan, nil
 }
 
-// cleanOrphanedTmp removes any "*.tmp" file directly under <root>/art/
-// older than tmpOrphanAge — the crash-orphan case for Store.Save's
-// write-then-rename mechanic (writeArtifactFile in
-// internal/artifact/store.go): a process that dies between the
-// os.WriteFile and the os.Rename (or whose Rename fails and whose own
-// best-effort os.Remove(tmp) cleanup also fails) leaves a stray
-// "<art_id>.tmp" behind. Save only reaches tx.Commit() after
-// writeArtifactFile returns successfully, so a surviving tmp file's
-// transaction was always rolled back — no committed row ever points at
-// it. (Note: SQLite AUTOINCREMENT does NOT guarantee that art_id will
-// never be reused by a later, successful Save — verified empirically, a
-// rolled-back insert's rowid is reused by the very next insert when
-// nothing else has committed in between. That is not a hazard here
-// either way: os.WriteFile always truncates, so whether gc removes a
-// stale tmp first or a reused Save just overwrites it directly, the
-// file's final content is identical — this cleanup is purely reclaiming
-// disk space, never a correctness precondition for a future write.) The
-// age guard is what makes it safe to run concurrently with a live Save: a
-// real in-flight tmp file is only ever open for the duration of one
-// os.WriteFile call — well under a second — so it can never be mistaken
-// for stale garbage and removed out from under its writer.
-func cleanOrphanedTmp(root string) (freed int64, err error) {
-	artDir := filepath.Join(root, "art")
-	entries, err := os.ReadDir(artDir)
+// gcStore retains the run rows and never touches history, audit or shell state.
+// A write transaction serializes planning with other collectors. Its durable
+// markers are committed before a second transaction unlinks and finalizes;
+// interrupted finalization is idempotent on the next pass.
+func gcStore(store *artifact.Store, cutoff time.Time, maxBytes int64, protect map[string]bool, opts gcOptions) (pruned int, freed int64, err error) {
+	ctx := context.Background()
+	var conn *sql.Conn
+	if store.DB != nil {
+		conn, err = store.DB.Conn(ctx)
+		if err != nil {
+			return 0, 0, err
+		}
+		defer conn.Close()
+	}
+	var plan []gcCandidate
+	var art *os.Root
+	defer func() {
+		if art != nil {
+			_ = art.Close()
+		}
+	}()
+	prepare := func() error {
+		if conn != nil {
+			plan, err = gcPlan(ctx, conn, cutoff, maxBytes, protect)
+			if err != nil {
+				return err
+			}
+		}
+		if len(plan) == 0 && !opts.cleanTmp {
+			return nil
+		}
+		art, err = openGCArtifacts(store.Root)
+		if err != nil {
+			return err
+		}
+		for _, c := range plan {
+			size, err := gcArtifact(art, c.id, false)
+			if err != nil {
+				return err
+			}
+			if opts.dryRun {
+				pruned++
+				freed += size
+			} else if !c.pending {
+				if _, err := conn.ExecContext(ctx, `UPDATE runs SET pruned=? WHERE art_id=?`, pendingPrune, c.id); err != nil {
+					return fmt.Errorf("mark %s pending prune: %w", c.id, err)
+				}
+			}
+		}
+		return nil
+	}
+	cleanTmp := func() error {
+		if !opts.cleanTmp || art == nil {
+			return nil
+		}
+		n, err := gcOrphans(art, time.Now().Add(-tmpOrphanAge), opts.dryRun)
+		freed += n
+		return err
+	}
+	if opts.dryRun {
+		if err := prepare(); err != nil {
+			return pruned, freed, err
+		}
+		err = cleanTmp()
+		return pruned, freed, err
+	}
+	if err := gcWrite(ctx, conn, prepare); err != nil {
+		return 0, 0, err
+	}
+	if len(plan) == 0 && art == nil {
+		return 0, 0, nil
+	}
+	err = gcWrite(ctx, conn, func() error {
+		for _, c := range plan {
+			res, err := conn.ExecContext(ctx, `UPDATE runs SET pruned=1 WHERE art_id=? AND pruned=?`, c.id, pendingPrune)
+			if err != nil {
+				return fmt.Errorf("finish pruning %s: %w", c.id, err)
+			}
+			affected, err := res.RowsAffected()
+			if err != nil {
+				return err
+			}
+			if affected == 0 {
+				continue // a concurrent collector finished this candidate
+			}
+			size, err := gcArtifact(art, c.id, true)
+			if err != nil {
+				return err
+			}
+			pruned++
+			freed += size
+		}
+		return cleanTmp()
+	})
+	return pruned, freed, err
+}
+
+func gcWrite(ctx context.Context, conn *sql.Conn, fn func() error) error {
+	// Store.Save takes SQLite's writer lock before creating its temporary
+	// file. Hold the same lock while looking for and deleting orphans, even
+	// if a live writer could have been stalled longer than tmpOrphanAge.
+	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+		return fmt.Errorf("reserve store writer: %w", err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			if _, err := conn.ExecContext(ctx, `ROLLBACK`); err != nil {
+				_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+			}
+		}
+	}()
+	if err := fn(); err != nil {
+		return err
+	}
+	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
+		return fmt.Errorf("commit gc: %w", err)
+	}
+	committed = true
+	return nil
+}
+
+func openGCArtifacts(root string) (*os.Root, error) {
+	path := filepath.Join(root, "art")
+	info, err := os.Lstat(path)
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
 	if err != nil {
+		return nil, err
+	}
+	if !info.IsDir() {
+		return nil, fmt.Errorf("refuse non-directory artifact path %s", path)
+	}
+	art, err := os.OpenRoot(path)
+	if err != nil {
+		return nil, err
+	}
+	opened, err := art.Stat(".")
+	if err != nil || !os.SameFile(info, opened) {
+		_ = art.Close()
+		if err != nil {
+			return nil, err
+		}
+		return nil, fmt.Errorf("artifact directory changed while opening %s", path)
+	}
+	return art, nil
+}
+
+func gcArtifact(art *os.Root, name string, remove bool) (int64, error) {
+	if art == nil {
+		return 0, nil
+	}
+	info, err := art.Lstat(name)
+	if os.IsNotExist(err) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("inspect artifact %s: %w", name, err)
+	}
+	if !info.Mode().IsRegular() {
+		return 0, fmt.Errorf("refuse non-regular artifact %s", name)
+	}
+	if remove {
+		return unlinkGCFile(art, name, info.Size())
+	}
+	return info.Size(), nil
+}
+
+// Only the artifact store's current and legacy temporary names are eligible.
+func gcTempName(name string) bool {
+	base, ok := strings.CutSuffix(name, ".tmp")
+	if !ok {
+		return false
+	}
+	if suffix, ok := strings.CutPrefix(base, ".artifact-"); ok {
+		return suffix != ""
+	}
+	id, ok := strings.CutPrefix(base, "a")
+	if !ok || id == "" {
+		return false
+	}
+	for i := range len(id) {
+		if id[i] < '0' || id[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func gcOrphans(art *os.Root, cutoff time.Time, dryRun bool) (freed int64, err error) {
+	dir, err := art.Open(".")
+	if err != nil {
+		return 0, err
+	}
+	defer dir.Close()
+	for {
+		entries, readErr := dir.ReadDir(128)
+		for _, e := range entries {
+			name := e.Name()
+			if !e.Type().IsRegular() || !gcTempName(name) {
+				continue
+			}
+			info, err := art.Lstat(name)
+			if os.IsNotExist(err) {
+				continue
+			}
+			if err != nil {
+				return freed, err
+			}
+			if !info.Mode().IsRegular() || info.ModTime().After(cutoff) {
+				continue
+			}
+			size := info.Size()
+			if !dryRun {
+				size, err = unlinkGCFile(art, name, size)
+				if err != nil {
+					return freed, err
+				}
+			}
+			freed += size
+		}
+		if readErr == io.EOF {
+			return freed, nil
+		}
+		if readErr != nil {
+			return freed, readErr
+		}
+	}
+}
+
+func unlinkGCFile(art *os.Root, name string, size int64) (int64, error) {
+	if err := art.Remove(name); err != nil {
 		if os.IsNotExist(err) {
 			return 0, nil
 		}
-		return 0, fmt.Errorf("read %s: %w", artDir, err)
+		return 0, fmt.Errorf("remove %s: %w", name, err)
 	}
-
-	cutoff := time.Now().Add(-tmpOrphanAge)
-	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(e.Name(), ".tmp") {
-			continue
-		}
-		info, infoErr := e.Info()
-		if infoErr != nil {
-			// The file vanished between ReadDir and Info (e.g. its own
-			// Save just completed the rename that removes the .tmp name) —
-			// not a gc failure, just nothing left to remove.
-			continue
-		}
-		if info.ModTime().After(cutoff) {
-			continue
-		}
-		path := filepath.Join(artDir, e.Name())
-		if rmErr := os.Remove(path); rmErr != nil {
-			if os.IsNotExist(rmErr) {
-				continue
-			}
-			return freed, fmt.Errorf("remove orphaned tmp %s: %w", path, rmErr)
-		}
-		freed += info.Size()
-	}
-	return freed, nil
+	return size, nil
 }

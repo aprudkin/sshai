@@ -50,7 +50,7 @@ func localArgs(args []string, stdout, stderr io.Writer, run localRunFunc, store 
 	fs.SetOutput(stderr)
 	shellFlag := fs.String("shell", "", `required local interpreter: "bash" or "pwsh"`)
 	bodyFile := fs.String("body-file", "", `read the command body from a file ("-" for stdin) instead of the "-- command" form`)
-	fs.Bool("no-shell-state", false, "unsupported: remote Windows only")
+	fs.Bool("no-shell-state", false, "unsupported: remote run only")
 	wantDelta := fs.Bool("delta", false, "print diff vs previous local run of same (shell, ctx, command)")
 	budget := fs.Int("budget", 0, "output budget in tokens (~bytes/4); default from config")
 	timeoutFlag := fs.Int("timeout", 0, "timeout in seconds; default from config")
@@ -75,7 +75,7 @@ func localArgs(args []string, stdout, stderr io.Writer, run localRunFunc, store 
 		}
 	})
 	if noShellStateSet {
-		fmt.Fprintln(stderr, "local: --no-shell-state is supported only by remote Windows run")
+		fmt.Fprintln(stderr, "local: --no-shell-state is supported only by remote run")
 		return exitUsage
 	}
 	if *shellFlag != localShellBash && *shellFlag != localShellPwsh {
@@ -248,7 +248,7 @@ func runLocal(store *artifact.Store, streamCap int64, run localRunFunc, opts loc
 		storedExit = 0
 	}
 	meta := artifact.Meta{
-		Host: opts.target, Ctx: opts.ctx, Command: commandKey, Exit: storedExit,
+		Host: opts.target, Ctx: opts.ctx, Command: commandKey, Exit: storedExit, Interpreter: opts.shell,
 		ShellStateMode: artifact.ShellStateStateful,
 		LocalError:     localError, DurationMs: durationMs, Truncated: result.Truncated,
 		Ts: time.Now(),

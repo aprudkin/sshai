@@ -5,10 +5,59 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/aprudkin/sshai/internal/session"
+	"github.com/aprudkin/sshai/internal/transport"
 )
+
+type parallelTr struct {
+	multiHostTr
+	active, peak atomic.Int32
+	firstPair    chan struct{}
+}
+
+func (tr *parallelTr) Exec(host, cmd string, stdin []byte, timeout time.Duration) (transport.Result, error) {
+	n := tr.active.Add(1)
+	defer tr.active.Add(-1)
+	for old := tr.peak.Load(); n > old; old = tr.peak.Load() {
+		if tr.peak.CompareAndSwap(old, n) {
+			if n == 2 {
+				close(tr.firstPair)
+			}
+			break
+		}
+	}
+	select {
+	case <-tr.firstPair:
+	case <-time.After(timeout):
+		return transport.Result{}, &transport.TransportError{Reason: "timeout"}
+	}
+	return tr.multiHostTr.Exec(host, cmd, stdin, timeout)
+}
+
+func TestBoundedParallelRunPreservesInputOrder(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("SSHAI_ROOT", root)
+	hosts := []string{"five", "two", "three", "one", "four"}
+	seedLinuxFacts(t, root, hosts...)
+	tr := &parallelTr{firstPair: make(chan struct{})}
+	args := append([]string{"--parallel", "2", "--timeout", "3"}, hosts...)
+	var out, diag bytes.Buffer
+	if rc := runWith(tr, append(args, "--", "true"), &out, &diag); rc != 0 || tr.peak.Load() != 2 {
+		t.Fatalf("rc=%d parallel=%d %s", rc, tr.peak.Load(), &diag)
+	}
+	last := -1
+	for _, host := range hosts {
+		offset := hostIndex(out.String(), host)
+		if offset <= last {
+			t.Fatalf("missing or reordered %s: %s", host, &out)
+		}
+		last = offset
+	}
+}
 
 // These errors must identify the invalid invocation shape, without consuming
 // a body or starting transport. In particular, flag.Parse consumes a leading
@@ -19,6 +68,11 @@ func TestRunArgumentShapeErrors(t *testing.T) {
 		args []string
 		want []string
 	}{
+		{"duplicate target", []string{"--body-file", "-", "web01", "web01"}, []string{"duplicate host alias"}},
+		{"mixed command forms", []string{"--body-file", "-", "web01", "--", "echo", "web02"}, []string{"conflicts"}},
+		{"option as target", []string{"--body-file", "-", "web01", "-other"}, []string{"not start"}},
+		{"empty worker pool", []string{"--parallel", "0", "web01", "--", "true"}, []string{"--parallel"}},
+		{"negative worker pool", []string{"--parallel=-1", "web01", "--", "true"}, []string{"--parallel"}},
 		{"body file after host", []string{"web01", "--body-file", "missing.ps1"}, []string{"--body-file", "before hosts", "sshai run [flags] --body-file <file|-> <host...>"}},
 		{"body file equals after host", []string{"web01", "--body-file=missing.ps1"}, []string{"--body-file", "before hosts"}},
 		{"single dash flag after host", []string{"web01", "-timeout", "30", "--", "true"}, []string{"-timeout", "before hosts", "sshai run [flags] <host...> -- <command>"}},

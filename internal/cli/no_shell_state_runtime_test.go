@@ -111,6 +111,11 @@ func TestNoShellStateRuntimeEvidence(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
+				if tc.name != "timeout" {
+					if _, err := os.Stat(filepath.Join(tr.dir, "staged.ps1")); !os.IsNotExist(err) {
+						t.Fatalf("staging script left after execution: %v", err)
+					}
+				}
 				if tc.name == "success" && string(body) != "permitted\n" {
 					t.Fatalf("artifact=%q", body)
 				}

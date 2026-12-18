@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
@@ -21,6 +22,20 @@ func TestMain(m *testing.M) {
 		os.Exit(queryTestCat(os.Args[1:]))
 	case "grep":
 		os.Exit(queryTestGrep(os.Args[1:]))
+	case "flood":
+		chunk := strings.Repeat("x", 32<<10)
+		for i, w := range []*os.File{os.Stdout, os.Stderr} {
+			prefix := []string{"abcé", "xyzé"}[i]
+			if _, err := w.WriteString(prefix); err != nil {
+				os.Exit(3)
+			}
+			for range 64 {
+				if _, err := w.WriteString(chunk); err != nil {
+					os.Exit(3)
+				}
+			}
+		}
+		os.Exit(37)
 	case "signal":
 		p, err := os.FindProcess(os.Getpid())
 		if err != nil {
@@ -124,6 +139,40 @@ func TestQRunsLocalToolOverArtifact(t *testing.T) {
 	}
 }
 
+func TestQDrainsBothStreamsAfterClipping(t *testing.T) {
+	_, id, _ := newQueryTestStore(t)
+	tool := queryTestTool(t, "flood")
+
+	var out, errOut bytes.Buffer
+	if rc := Q([]string{"--budget", "1", id, "--", tool}, &out, &errOut); rc != 37 {
+		t.Fatalf("exit = %d, want child's exit 37; stderr = %q", rc, &errOut)
+	}
+	if out.String() != "abc"+clipSuffix || errOut.String() != "xyz"+clipSuffix {
+		t.Fatalf("stdout = %q, stderr = %q; want independent rune-safe prefixes and clip notices", &out, &errOut)
+	}
+}
+
+func TestQueryBudgetRejectsOutOfRange(t *testing.T) {
+	for _, cmd := range []struct {
+		name string
+		run  func([]string, io.Writer, io.Writer) int
+		args []string
+	}{
+		{"q", Q, []string{"a1", "--", "cat"}},
+		{"diff", Diff, []string{"a1", "a2"}},
+	} {
+		for _, invalid := range []string{"0", "-1", "262145"} {
+			t.Run(cmd.name+"/"+invalid, func(t *testing.T) {
+				var stderr bytes.Buffer
+				rc := cmd.run(append([]string{"--budget", invalid}, cmd.args...), io.Discard, &stderr)
+				if rc != 96 || !strings.Contains(stderr.String(), "--budget must be between 1 and 262144 tokens") {
+					t.Fatalf("exit = %d, stderr = %q; want budget usage error", rc, &stderr)
+				}
+			})
+		}
+	}
+}
+
 func TestQUnknownIDExits96(t *testing.T) {
 	newQueryTestStore(t)
 	tool := queryTestTool(t, "grep")
@@ -164,6 +213,49 @@ func TestDiffOfArtifactWithItselfPrintsNoDifference(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "no difference") {
 		t.Fatalf("stdout = %q, want it to contain %q", out.String(), "no difference")
+	}
+}
+
+func TestDiffLargeArtifactsWithSameSize(t *testing.T) {
+	root, id1, id2 := newQueryTestStore(t)
+	const size = 1<<20 + 1
+	var paths []string
+	for _, id := range []string{id1, id2} {
+		path := filepath.Join(root, "art", id)
+		f, err := os.Create(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = f.Truncate(size)
+		closeErr := f.Close()
+		if err != nil || closeErr != nil {
+			t.Fatalf("prepare %s: truncate=%v close=%v", id, err, closeErr)
+		}
+		paths = append(paths, path)
+	}
+
+	var out, stderr bytes.Buffer
+	if rc := Diff([]string{id1, id2}, &out, &stderr); rc != 0 || !strings.Contains(out.String(), "no difference") {
+		t.Fatalf("identical artifacts: exit=%d, stdout=%q, stderr=%q", rc, &out, &stderr)
+	}
+
+	f, err := os.OpenFile(paths[1], os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = f.WriteAt([]byte{'x'}, size-1)
+	closeErr := f.Close()
+	if err != nil || closeErr != nil {
+		t.Fatalf("change final byte: write=%v close=%v", err, closeErr)
+	}
+
+	out.Reset()
+	stderr.Reset()
+	if rc := Diff([]string{id1, id2}, &out, &stderr); rc != 96 ||
+		!strings.Contains(stderr.String(), "sshai q "+id1+" -- head -c 4096") ||
+		!strings.Contains(stderr.String(), "sshai q "+id2+" -- head -c 4096") ||
+		strings.Contains(out.String(), "no difference") {
+		t.Fatalf("large differing artifacts: exit=%d, stdout=%q, stderr=%q", rc, &out, &stderr)
 	}
 }
 
@@ -257,7 +349,7 @@ func TestQMissingToolBinaryExits96(t *testing.T) {
 	}
 }
 
-// TestQBudgetTrimIsValidUTF8AtMultiByteBoundary guards trimToBudget's
+// TestQBudgetTrimIsValidUTF8AtMultiByteBoundary guards queryOutput's
 // rune-boundary backoff: a raw byte cut at budgetTokens*4 can land inside a
 // multi-byte rune (this tool's remote output is arbitrary UTF-8 — Cyrillic
 // hostnames, pwsh CLIXML, etc.), which would hand the agent an invalid,

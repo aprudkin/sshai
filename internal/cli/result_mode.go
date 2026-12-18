@@ -18,6 +18,7 @@ type resultModeOptions struct {
 }
 
 type hostRunResult struct {
+	host    string
 	outcome RunOutcome
 	stdout  bytes.Buffer
 	stderr  bytes.Buffer
@@ -27,25 +28,29 @@ type hostRunResult struct {
 // hosts. It owns human/JSON selection, deterministic buffer flushing, internal
 // failure fallback, aggregation, envelope rendering, and side-file publication.
 func writeRunResults(root string, runs []hostRunResult, mode resultModeOptions, stdout, stderr io.Writer) int {
-	outcomes := make([]RunOutcome, len(runs))
-	internalFailed := false
-	for i := range runs {
-		outcomes[i] = runs[i].outcome
-		internalFailed = internalFailed || runs[i].outcome.Kind() == runOutcomeInternalFailure
-	}
-
-	if mode.format != "json" || internalFailed {
-		exitCode := writeHumanRunResults(runs, stdout, stderr)
-		if mode.format == "json" {
-			// An unsaved internal failure breaks the v1 runs/hosts invariant, so
-			// JSON mode preserves the established human fallback and exit 96.
-			return exitUsage
+	if mode.format == "json" {
+		for i := range runs {
+			if runs[i].outcome.Kind() == runOutcomeInternalFailure {
+				// V1 cannot represent unsaved internal failures. Preserve
+				// its human fallback and exit 96.
+				writeHumanRunResults(runs, stdout, stderr)
+				return exitUsage
+			}
 		}
-		return exitCode
+	} else if mode.format != "json-v2" {
+		return writeHumanRunResults(runs, stdout, stderr)
 	}
 
 	for i := range runs {
 		_, _ = stderr.Write(runs[i].stderr.Bytes())
+	}
+	if mode.format == "json-v2" {
+		return writeResultModeV2(root, runs, mode.resultOut, stdout, stderr)
+	}
+
+	outcomes := make([]RunOutcome, len(runs))
+	for i := range runs {
+		outcomes[i] = runs[i].outcome
 	}
 	return writeResultMode(root, outcomes, mode.resultOut, stdout, stderr)
 }
@@ -108,38 +113,48 @@ func writeHumanRunResults(runs []hostRunResult, stdout, stderr io.Writer) int {
 
 // summarizeRunOutcomes builds the unchanged v1 summary and runs slice from
 // typed per-host outcomes. Policy-denied hosts have no artifact and stay out
-// of runs. Internal failures are counted as failed, but callers must not render
-// a JSON envelope containing them because no artifact exists for that host.
+// of runs. V1 callers handle unsaved internal failures before rendering.
+// V2 accounts for them separately.
 func summarizeRunOutcomes(outcomes []RunOutcome) (artifact.Summary, []artifact.Meta) {
 	summary := artifact.Summary{Hosts: len(outcomes)}
 	saved := make([]artifact.Meta, 0, len(outcomes))
 	for _, outcome := range outcomes {
-		meta, hasMeta := outcome.Meta()
-		if hasMeta {
+		if meta, ok := outcome.Meta(); ok {
 			saved = append(saved, meta)
 		}
-		switch outcome.Kind() {
-		case runOutcomeSuccess:
-			summary.OK++
-		case runOutcomeRemoteNonZero:
-			summary.Failed++
-			summary.WorstExit = max(summary.WorstExit, meta.Exit)
-		case runOutcomeLocalFailure:
-			summary.Failed++
-			summary.LocalErrors++
-			summary.WorstExit = max(summary.WorstExit, exitUsage)
-		case runOutcomeTransportFailure:
-			summary.TransportErrors++
-		case runOutcomeSetupFailure:
-			summary.Failed++
-			summary.SetupErrors++
-		case runOutcomePolicyDenied:
-			summary.PolicyDenied++
-		case runOutcomeInternalFailure, runOutcomeInvalid:
-			summary.Failed++
-		}
+		addRunOutcome(&summary, outcome)
 	}
 	return summary, saved
+}
+
+func addRunOutcome(summary *artifact.Summary, outcome RunOutcome) {
+	switch outcome.Kind() {
+	case runOutcomeSuccess:
+		summary.OK++
+	case runOutcomeRemoteNonZero:
+		summary.Failed++
+		summary.WorstExit = max(summary.WorstExit, outcome.ExitCode())
+	case runOutcomeLocalFailure:
+		summary.Failed++
+		summary.LocalErrors++
+		summary.WorstExit = max(summary.WorstExit, exitUsage)
+	case runOutcomeTransportFailure:
+		summary.TransportErrors++
+	case runOutcomeSetupFailure:
+		summary.Failed++
+		summary.SetupErrors++
+	case runOutcomePolicyDenied:
+		summary.PolicyDenied++
+	case runOutcomeInternalFailure, runOutcomeInvalid:
+		summary.Failed++
+	}
+}
+
+func addV2RunOutcome(summary *artifact.SummaryV2, outcome RunOutcome) {
+	addRunOutcome(&summary.Summary, outcome)
+	if kind := outcome.Kind(); kind == runOutcomeInternalFailure || kind == runOutcomeInvalid {
+		summary.InternalErrors++
+	}
 }
 
 // renderResultEnvelope aggregates outcomes and renders one unchanged v1 JSON
@@ -165,17 +180,35 @@ func resultModeExitCode(summary artifact.Summary) int {
 	}
 }
 
-// writeResultMode is the shared single-host and fan-out JSON path. It writes
-// stdout before attempting the side file, preserving the established failure
-// ordering and leaving worker diagnostic flushing to the run controller.
+// writeResultMode renders and publishes the v1 envelope.
 func writeResultMode(root string, outcomes []RunOutcome, resultOut string, stdout, stderr io.Writer) int {
 	document, summary := renderResultEnvelope(root, outcomes, newBatchID())
+	return publishResultMode(document, resultOut, resultModeExitCode(summary), stdout, stderr)
+}
+
+func writeResultModeV2(root string, runs []hostRunResult, resultOut string, stdout, stderr io.Writer) int {
+	summary := artifact.SummaryV2{Summary: artifact.Summary{Hosts: len(runs)}}
+	entries := make([]artifact.ResultEntryV2, len(runs))
+	for i := range runs {
+		run := &runs[i]
+		entries[i] = makeResultEntryV2(root, run.host, run.outcome)
+		addV2RunOutcome(&summary, run.outcome)
+	}
+	exitCode := resultModeExitCode(summary.Summary)
+	if summary.InternalErrors > 0 {
+		exitCode = exitUsage
+	}
+	return publishResultMode(artifact.RenderResultV2(entries, summary, newBatchID()), resultOut, exitCode, stdout, stderr)
+}
+
+// publishResultMode writes stdout before attempting to publish the side file.
+func publishResultMode(document []byte, resultOut string, exitCode int, stdout, stderr io.Writer) int {
 	_, _ = stdout.Write(document)
 	_, _ = stdout.Write([]byte("\n"))
 	if code := writeResultOut(resultOut, document, stderr); code != 0 {
 		return code
 	}
-	return resultModeExitCode(summary)
+	return exitCode
 }
 
 // newBatchID returns a crypto-random "a"+32-hex-chars correlation id, the

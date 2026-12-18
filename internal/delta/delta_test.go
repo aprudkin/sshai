@@ -2,6 +2,7 @@
 package delta
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"strings"
@@ -9,11 +10,16 @@ import (
 	"time"
 )
 
-func TestKeyNormalizesWhitespace(t *testing.T) {
-	a := Key("h", "c", "df  -h ")
-	b := Key("h", "c", "df -h")
-	if a != b {
-		t.Fatalf("Key(%q)=%q, want equal to Key(%q)=%q", "df  -h ", a, "df -h", b)
+func TestKeyPreservesCommandWhitespace(t *testing.T) {
+	for _, pair := range [][2]string{
+		{`printf '%s' 'a b'`, `printf '%s' 'a  b'`},
+		{`Write-Output "a b"`, `Write-Output "a  b"`},
+		{"echo x\necho y", "echo x echo y"},
+		{"df  -h ", "df -h"},
+	} {
+		if Key("h", "c", pair[0]) == Key("h", "c", pair[1]) {
+			t.Fatalf("commands %q and %q must have different keys", pair[0], pair[1])
+		}
 	}
 }
 
@@ -70,6 +76,26 @@ func TestRenderChangedProducesUnifiedDiff(t *testing.T) {
 	}
 	if !strings.Contains(got, "-old") || !strings.Contains(got, "+new") {
 		t.Fatalf("Render = %q, want it to contain -old and +new", got)
+	}
+}
+
+func TestRenderLineLimit(t *testing.T) {
+	prevPath := filepath.Join(t.TempDir(), "a1")
+	old := bytes.Repeat([]byte("old\n"), maxDiffLines+1)
+	if err := os.WriteFile(prevPath, old, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	prevTs := time.Now()
+
+	got, err := Render(prevPath, old, "a1", prevTs, 500)
+	if err != nil || !strings.HasPrefix(got, "no change since a1") {
+		t.Fatalf("identical line-heavy artifacts: result=%q err=%v", got, err)
+	}
+	got, err = Render(prevPath, []byte("new\n"), "a1", prevTs, 500)
+	if err != nil ||
+		!strings.Contains(got, "unified diff skipped") ||
+		!strings.Contains(got, "sshai q a1 -- head -c 4096") {
+		t.Fatalf("differing line-heavy artifacts: result=%q err=%v", got, err)
 	}
 }
 

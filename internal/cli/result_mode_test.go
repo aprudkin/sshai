@@ -373,16 +373,16 @@ func TestRunResultFormatHumanModeByteEquivalent(t *testing.T) {
 			hosts:  []string{"h1"},
 			rcs:    map[string]int{"h1": 0},
 			wantRC: 0,
-			want:   "aN host=h1 exit=0 shell-state=stateful lines=1 bytes=6B time=X\nfile=<path>\nhello\n",
+			want:   "aN host=h1 exit=0 shell-state=stateful interpreter=bash lines=1 bytes=6B time=X\nfile=<path>\nhello\n",
 		},
 		{
 			name:   "fan out",
 			hosts:  []string{"h1", "h2"},
 			rcs:    map[string]int{"h1": 0, "h2": 5},
 			wantRC: 5,
-			want: "aN host=h1 exit=0 shell-state=stateful lines=1 bytes=6B time=X\nfile=<path>\nhello\n" +
+			want: "aN host=h1 exit=0 shell-state=stateful interpreter=bash lines=1 bytes=6B time=X\nfile=<path>\nhello\n" +
 				"\n" +
-				"aN host=h2 exit=5 shell-state=stateful lines=1 bytes=6B time=X\nfile=<path>\nhello\n" +
+				"aN host=h2 exit=5 shell-state=stateful interpreter=bash lines=1 bytes=6B time=X\nfile=<path>\nhello\n" +
 				"hosts=2 ok=1 failed=1 transport-errors=0\n",
 		},
 	}
@@ -659,5 +659,91 @@ func TestNewBatchIDHasArtifactShapeAndVaries(t *testing.T) {
 	}
 	if first == second {
 		t.Fatalf("consecutive batch ids unexpectedly match: %q", first)
+	}
+}
+
+func TestRunResultFormatJSONV2FanOut(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("SSHAI_ROOT", root)
+	hosts := []string{"good", "held", "lost", "bad"}
+	seedLinuxFacts(t, root, hosts...)
+	if err := os.WriteFile(filepath.Join(root, "config.toml"), []byte("[hosts.held]\nreadonly = true\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tr := &multiHostTr{rcs: map[string]int{"bad": 23}, transportErr: map[string]string{"lost": "ssh"}}
+	path := filepath.Join(t.TempDir(), "result.json")
+	var stdout, stderr bytes.Buffer
+	rc := runWith(tr, []string{"--result-format=json-v2", "--result-out", path, "good", "held", "lost", "bad", "--", "rm", "/command-secret"}, &stdout, &stderr)
+	if rc != exitTransport {
+		t.Fatalf("rc=%d, want %d; stderr=%q", rc, exitTransport, stderr.String())
+	}
+	resultOut, err := os.ReadFile(path)
+	if err != nil || !bytes.Equal(resultOut, stdout.Bytes()) {
+		t.Fatalf("result-out differs from stdout: %v", err)
+	}
+	var envelope struct {
+		SchemaVersion string             `json:"schema_version"`
+		Summary       artifact.SummaryV2 `json:"summary"`
+		Runs          []map[string]any   `json:"runs"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &envelope); err != nil {
+		t.Fatalf("stdout is not one result envelope: %v; stdout=%q", err, stdout.String())
+	}
+	wantSummary := artifact.SummaryV2{Summary: artifact.Summary{Hosts: 4, OK: 1, Failed: 1, TransportErrors: 1, PolicyDenied: 1, WorstExit: 23}}
+	if envelope.SchemaVersion != "v2" || envelope.Summary != wantSummary || len(envelope.Runs) != len(hosts) {
+		t.Fatalf("envelope=%+v", envelope)
+	}
+	statuses := []string{"success", "policy_denied", "transport_failure", "remote_nonzero"}
+	exits := []any{float64(0), nil, nil, float64(23)}
+	for i, run := range envelope.Runs {
+		if exit, ok := run["exit"]; !ok || exit != exits[i] || run["host"] != hosts[i] || run["status"] != statuses[i] {
+			t.Fatalf("run[%d]=%v", i, run)
+		}
+		if i != 0 {
+			if _, ok := run["command"]; ok {
+				t.Fatalf("failure row %d exposes the command", i)
+			}
+		}
+	}
+	good, held, lost := envelope.Runs[0], envelope.Runs[1], envelope.Runs[2]
+	if good["interpreter"] != "bash" || good["sha256"] == "" || good["sha256"] == nil {
+		t.Fatalf("missing saved success evidence: %v", good)
+	}
+	if held["remote_completion"] != "not_started" || held["interpreter"] != "" || held["id"] != nil {
+		t.Fatalf("wrong policy outcome: %v", held)
+	}
+	if lost["remote_completion"] != "unknown" || lost["transport_error"] != "ssh" || lost["artifact_path"] == nil {
+		t.Fatalf("missing saved transport failure evidence: %v", lost)
+	}
+}
+
+func TestRunResultFormatJSONV2SaveFailureDoesNotAssertNonExecution(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("SSHAI_ROOT", root)
+	seedLinuxFacts(t, root, "web01")
+	store := openOutcomeTestStore(t, root)
+	poisonArtifactDir(t, root)
+	tr := &fakeTr{}
+	var stdout, stderr bytes.Buffer
+	rc := runWithStore(tr, store, []string{"--result-format=json-v2", "web01", "--", "echo", "command-secret"}, &stdout, &stderr)
+	if rc != exitUsage || tr.calls != 1 {
+		t.Fatalf("rc=%d calls=%d stderr=%q", rc, tr.calls, stderr.String())
+	}
+	var envelope struct {
+		Summary artifact.SummaryV2 `json:"summary"`
+		Runs    []map[string]any   `json:"runs"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &envelope); err != nil {
+		t.Fatalf("stdout is not one result envelope: %v; stdout=%q", err, stdout.String())
+	}
+	if len(envelope.Runs) != 1 || envelope.Summary.InternalErrors != 1 || envelope.Summary.Failed != 1 {
+		t.Fatalf("envelope=%+v", envelope)
+	}
+	run := envelope.Runs[0]
+	if exit, ok := run["exit"]; !ok || exit != nil || run["host"] != "web01" || run["status"] != "internal_failure" || run["remote_completion"] != "unknown" {
+		t.Fatalf("wrong unsaved outcome: %v", run)
+	}
+	if _, ok := run["artifact_path"]; ok || strings.Contains(stdout.String(), "command-secret") {
+		t.Fatalf("unsaved outcome exposes an artifact or command: %q", stdout.String())
 	}
 }

@@ -121,7 +121,7 @@ func TestRemoteFailureEvidence(t *testing.T) {
 					fake.marker = "marker"
 					rc, outcomes = runInvocationFollow(deps, opts, resultModeOptions{format: "json"}, &out, &errOut, time.Second)
 				} else {
-					rc, outcomes = runInvocation(deps, opts, resultModeOptions{format: "json"}, &out, &errOut)
+					rc, outcomes = runInvocation(deps, opts, 1, resultModeOptions{format: "json"}, &out, &errOut)
 				}
 				if rc != tc.exit || len(outcomes) != 1 {
 					t.Fatalf("rc=%d outcomes=%v stderr=%s", rc, outcomes, &errOut)

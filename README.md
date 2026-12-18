@@ -23,9 +23,10 @@ Commands in. Compact evidence out.
 
 ## Who it is for
 
-Use `sshai` for already-authorized, non-interactive commands on hosts reachable through
-`ssh_config`, when you need evidence without replaying large results into an agent conversation.
-It keeps transport, evidence, and operational authority separate.
+Use `sshai` for already-authorized, non-interactive diagnostics on hosts reachable through
+`ssh_config`, when you need bounded output, a retained artifact, or comparable snapshots. It is
+not the default for all SSH work. Use ordinary OpenSSH for simple one-off checks with small
+output, and the approved workflow for transfers, interactive tasks, and changes.
 
 ## Agent skill
 
@@ -43,7 +44,7 @@ agent harnesses can load the same skill.
   with a Windows PowerShell 5.1 fallback or an explicitly required host.
 - Run an explicitly selected local `bash` or `pwsh` through `sshai local`; it is not an SSH fallback.
 - Store output locally and return a bounded passport with outcome and artifact location.
-- Query, diff, and search artifacts without replaying whole command results.
+- Verify, query, and compare retained artifacts without replaying whole command results.
 - Use `--body-file` for multiline commands, JSON result envelopes, `--delta`, and named contexts.
 - Return bounded, sanitized diagnostics for recognized SSH failures.
 - Fail closed for interactive programs, secret stdin, ad-hoc identities, and unsupported two-hop
@@ -84,8 +85,8 @@ Pi users can then enable the installed skill explicitly:
 pi install "$(brew --prefix sshai)/share/sshai"
 ```
 
-Other Agent Skills-compatible harnesses can load `.ai-archive/skills/sshai/SKILL.md` from the package share
-directory reported by `brew --prefix sshai`.
+Other Agent Skills-compatible harnesses can load
+`$(brew --prefix sshai)/share/sshai/skills/sshai/SKILL.md`.
 
 ### From source
 
@@ -96,15 +97,16 @@ go test ./...
 scripts/install.sh
 ```
 
-The installer copies the skill to `${SSHAI_SHARE_DIR:-$HOME/.local/share/sshai}`. Pi can load that
-directory as a local package:
+The installer puts the binary in `${SSHAI_INSTALL_DIR:-$HOME/.local/bin}` and the skill in
+`${SSHAI_SHARE_DIR:-$HOME/.local/share/sshai}/skills/sshai/SKILL.md`. Add the binary directory
+to `PATH` if needed. Pi can load the share directory as a local package:
 
 ```bash
 pi install "${SSHAI_SHARE_DIR:-$HOME/.local/share/sshai}"
 ```
 
-Other compatible harnesses can load or copy its `.ai-archive/skills/sshai/` directory into their configured
-skill location.
+Other compatible harnesses can load the installed `SKILL.md` or copy its containing `skills/sshai`
+directory into their configured skill location.
 
 ## Quick start
 
@@ -112,10 +114,13 @@ skill location.
 sshai run web01 -- df -h
 ```
 
-Host aliases must match `[A-Za-z0-9._-]+`; path separators, whitespace, `.` and `..` are rejected to
-keep each alias inside its local state directory.
+Replace the example aliases with your configured SSH aliases. Put all `run` options before the
+first alias. Each alias must match `[A-Za-z0-9._-]+`, must not start with `-` or be `.` or `..`,
+and may appear only once per invocation. Fan-out runs at most five hosts at a time by default;
+set `--parallel N` to change the limit. Results are reported in input order.
 
-Keep a multiline body out of process arguments:
+Keep a multiline body out of process arguments. Use a prepared script without secrets, and omit
+the `-- <command>` form when using `--body-file`:
 
 ```bash
 sshai run --body-file check.ps1 win01
@@ -153,6 +158,19 @@ fallback, or select Windows PowerShell 5.1 when a command requires it:
 sshai run --powershell-host windows-powershell --body-file check.ps1 sccm01
 ```
 
+An explicit PowerShell selection does not change automatic selection for later runs. Remote
+PowerShell stages each script at a unique path and attempts to remove it after the run. A crash,
+timeout, or lost connection can leave files behind; local `gc` cannot remove them.
+
+Remote runs are stateful by default: they replay and capture working-directory and environment
+state for the selected context. If a saved working directory cannot be restored, the body does
+not run. Fix the directory or choose a fresh context. For an independent check, use
+`sshai run --no-shell-state web01 -- uptime`. This works on Linux (Bash or POSIX shell) and Windows
+(both PowerShell hosts) and leaves existing shell-state snapshots alone. When SSH discovery
+detects Darwin on macOS, it records the Unix host fact as `OS=linux` and uses the same Bash/POSIX
+path. Set any required working directory in the body. The shell still inherits its environment,
+and artifacts, history, and Windows staging remain. `sshai local` rejects `--no-shell-state`.
+
 After direct authorization for one exact alias, accept only its previously unknown host key:
 
 ```bash
@@ -165,11 +183,45 @@ Bypass a configured `ProxyJump` for one direct-route invocation without changing
 sshai run --proxy-jump=none direct01 -- uname -a
 ```
 
-For automation, request a versioned JSON envelope:
+### Read and verify evidence
+
+For new automation, use `json-v2`. The `runs` array has one entry per target in input order,
+including failures without a saved artifact. Check each entry's `status` and whether it has an
+artifact ID; `exit` is `null` when no command exit is available. `interpreter` names the shell that
+was selected, or is empty when unknown. Existing consumers can keep `--result-format=json` for
+unchanged v1; v1 does not guarantee a row for every target.
 
 ```bash
-sshai run --result-format=json web01 -- uname -a
+sshai run --no-shell-state --result-format=json-v2 --parallel 2 web01 web02 -- uname -a
 ```
+
+Either JSON format can also write the same envelope atomically to a private file with
+`--result-out FILE`. Protect that file separately from the artifact store.
+
+To check a saved artifact, substitute its ID below. `verify` checks retained bytes locally and
+reports integrity separately from the recorded command outcome; it does not reconnect or rerun
+the command. Exit `0` requires intact, non-truncated evidence and command success; exit `1`
+means verification failed or evidence was unavailable. Use `--host` to match the recorded alias.
+The check does not authenticate the evidence against changes to both the local index and file.
+
+```bash
+sshai verify a123 --host web01 --json
+sshai q a123 -- head -n 20
+sshai diff a123 a124
+```
+
+`q` appends the stored file path to a local tool's arguments, not stdin. Use a trusted reader:
+`q` bounds returned output, not tool permissions or runtime. `q` and `diff` accept `--budget`
+from 1 to 262144 tokens (default 500, at about four bytes per token). A clipped preview is not
+the full artifact, and discarded capture (`truncated=1`) cannot be recovered from the store.
+For differing artifacts, `diff` produces a unified diff only up to 1 MiB and 2,000 lines per
+artifact. For larger results, query a portion instead, e.g. `sshai q a123 -- head -c 4096`.
+Explicit `diff` compares the saved data for the IDs you give it. Automatic `--delta` compares only
+successful, complete, retained text snapshots of the same host, context, and body with matching
+known interpreter and shell-state mode. If no comparable baseline exists, there is no delta;
+the run still records its own result.
+
+### Follow a long-running check
 
 For one authorized host check expected to take about four minutes, allow five minutes for setup
 and execution, and opt into bounded JSONL events on stderr while preserving the final stdout
@@ -193,7 +245,18 @@ PowerShell setup form, sshai records `setup-error=windows-shell` with a fixed di
 exit `99`, and neither runs the user body nor caches host facts. An explicitly authorized host-key
 acceptance also returns the accepted algorithm and SHA-256 fingerprint.
 
-Run `sshai help` for the command inventory and `sshai help run` for its full execution contract.
+### Manage local retention
+
+Run `sshai gc --dry-run` to see what the current retention policy would reclaim, then `sshai gc`
+to apply it. By default, captured output files are subject to a seven-day age limit and a 1 GiB
+store size cap. Runs also clean up opportunistically, keeping the artifacts they just produced.
+Standalone `gc` can also clean up abandoned local artifact-write temp files at least ten minutes
+old. Run-log metadata, audit history, shell state, host facts and exported JSON need separate
+retention rules. OpenSSH's idle connection lifetime is separate (`control_persist`, default
+`15m`); abandoned remote staging must be handled on the remote host.
+
+Run `sshai help` for the command inventory and `sshai help run`, `sshai help verify`, or
+`sshai help gc` for details.
 
 ## Safety boundary
 
@@ -201,6 +264,8 @@ Run `sshai help` for the command inventory and `sshai help run` for its full exe
 host.
 
 - Use it only for separately authorized actions on configured aliases.
+- `readonly = true` is a heuristic check on command text, not a sandbox or proof of no side
+  effects. Enforce access with remote account permissions and use only trusted commands.
 - Keep passwords, tokens, keys, certificates, and expected secret output out of command text and
   artifacts.
 - Use `--accept-new-host-key HOST` only after direct authorization for that exact alias, and

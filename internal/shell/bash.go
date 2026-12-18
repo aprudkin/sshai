@@ -2,9 +2,11 @@
 package shell
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -48,10 +50,11 @@ func NewSentinel() string {
 }
 
 // BashWrap wraps body in a trap-EXIT epilogue that runs on every exit
-// path — normal return, `exit`, or a signal — and prints, after the
-// command's own output: a blank line, the sentinel, the remote cwd, and
-// a base64-encoded `env -0` dump, all consumed by BashParse. Before body
-// runs, it restores st.Cwd (when non-empty) and re-exports every
+// path out of the body and prints, after the command's own output: a blank
+// line, the sentinel, the remote cwd, and a base64-encoded `env -0` dump,
+// all consumed by BashParse. If a snapshot fails, no state frame is emitted
+// and the body's exit status is preserved. Before body runs, it restores
+// st.Cwd (when non-empty, aborting if unavailable) and re-exports every
 // variable in restore, sorted by name so the generated script is
 // deterministic across runs with the same inputs. The returned bytes are
 // meant for `bash -s` on stdin, keeping body text out of interpreter argv.
@@ -61,24 +64,54 @@ func BashWrap(body string, st State, restore map[string]string, sentinel string)
 	return BashWrapFollow(body, st, restore, sentinel, "")
 }
 
-// BashWrapFollow adds a control line immediately before the user body. The
-// empty marker preserves BashWrap's historical bytes exactly.
+// BashWrapFollow adds a control line immediately before the user body
+// when marker is nonempty.
 func BashWrapFollow(body string, st State, restore map[string]string, sentinel, marker string) []byte {
+	return bashWrap(body, st, restore, sentinel, marker, true)
+}
+
+// BashWrapNoState uses only POSIX shell syntax and builtins. It frames
+// output without restoring or collecting cwd/environment. The child still
+// inherits its normal cwd and process environment.
+func BashWrapNoState(body, sentinel, marker string) []byte {
+	return bashWrap(body, State{}, nil, sentinel, marker, false)
+}
+
+func bashWrap(body string, st State, restore map[string]string, sentinel, marker string, captureState bool) []byte {
 	var b strings.Builder
+
+	if st.Cwd != "" {
+		b.WriteString("if ! cd " + shq(st.Cwd) + " 2>/dev/null; then\n")
+		b.WriteString("  printf 'sshai: could not restore saved working directory: %s\\n' " + shq(st.Cwd) + "\n")
+		b.WriteString("  exit 1\nfi\n")
+	}
 
 	b.WriteString("__sshai_epilogue() {\n")
 	b.WriteString("  __sshai_rc=$?\n")
-	b.WriteString("  printf '\\n%s\\n' " + shq(sentinel) + "\n")
-	b.WriteString("  pwd\n")
-	b.WriteString("  env -0 | base64 | tr -d '\\n'\n")
-	b.WriteString("  printf '\\n'\n")
-	b.WriteString("  exit $__sshai_rc\n")
+	if captureState {
+		// POSIX pipelines have no pipefail. Send upstream failures around
+		// the pipeline through fd 3, using a byte outside the base64 alphabet.
+		b.WriteString(`  if __sshai_cwd=$(pwd) && __sshai_env=$(
+    {
+      { command env -0 || printf '!' >&3; } |
+        { command base64 || printf '!' >&3; } |
+        command tr -d '\n'
+    } 3>&1
+  ); then
+    case "$__sshai_env" in
+      *'!'*) ;;
+      *) printf '\n%s\n%s\n%s\n' ` + shq(sentinel) + ` "$__sshai_cwd" "$__sshai_env"
+         exit "$__sshai_rc" ;;
+    esac
+  fi
+  printf '\n%s\n' 'sshai: could not capture shell state'
+`)
+	} else {
+		b.WriteString("  printf '\\n%s\\n' " + shq(sentinel) + "\n")
+	}
+	b.WriteString("  exit \"$__sshai_rc\"\n")
 	b.WriteString("}\n")
 	b.WriteString("trap __sshai_epilogue EXIT\n")
-
-	if st.Cwd != "" {
-		b.WriteString("cd " + shq(st.Cwd) + " 2>/dev/null || true\n")
-	}
 
 	names := make([]string, 0, len(restore))
 	for name := range restore {
@@ -93,7 +126,7 @@ func BashWrapFollow(body string, st State, restore map[string]string, sentinel, 
 		b.WriteString("printf '%s\\n' " + shq(marker) + "\n")
 		// In follow mode local SSH stderr is deliberately not streamed. Combine
 		// the body's stderr remotely so user output still arrives on stdout.
-		b.WriteString("{\n")
+		b.WriteString("{\n:\n") // A comment-only body still needs a nonempty group.
 		b.WriteString(body)
 		if !strings.HasSuffix(body, "\n") {
 			b.WriteString("\n")
@@ -135,6 +168,29 @@ func BashParse(raw []byte, sentinel string) (out []byte, st State, ok bool) {
 		st.Env = decodeEnvDump(rest[1])
 	}
 	return out, st, true
+}
+
+// BashParseNoState removes the last exact sentinel line and its framing
+// newline, retaining output after the frame. Without a sentinel it returns
+// raw unchanged.
+func BashParseNoState(raw []byte, sentinel string) []byte {
+	for end := len(raw); ; {
+		start := bytes.LastIndexByte(raw[:end], '\n') + 1
+		if string(raw[start:end]) == sentinel {
+			before := raw[:max(start-1, 0)]
+			if end+1 >= len(raw) {
+				return before
+			}
+			if len(before) == 0 {
+				return raw[end+1:]
+			}
+			return slices.Concat(before, raw[end+1:])
+		}
+		if start == 0 {
+			return raw
+		}
+		end = start - 1
+	}
 }
 
 // splitAtSentinel scans lines from the end for the last line exactly

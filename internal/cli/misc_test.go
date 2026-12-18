@@ -3,6 +3,7 @@ package cli
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/aprudkin/sshai/internal/artifact"
+	"github.com/aprudkin/sshai/internal/config"
 	"github.com/aprudkin/sshai/internal/session"
 )
 
@@ -264,7 +266,7 @@ func TestGcStorePrunesByCutoffKeepsRowMarksPruned(t *testing.T) {
 	// configured RetentionDays value — the brief's "RetentionDays=0
 	// equivalent" case, expressed directly as a cutoff.
 	cutoff := time.Now().Add(time.Hour)
-	pruned, freed, err := gcStore(st, cutoff, 0, nil)
+	pruned, freed, err := gcStore(st, cutoff, 0, nil, gcOptions{})
 	if err != nil {
 		t.Fatalf("gcStore: %v", err)
 	}
@@ -319,7 +321,7 @@ func TestGcStorePrunesOldestFirstUntilUnderSizeCap(t *testing.T) {
 	// 150 bytes forces oldest-first pruning until the remaining total is
 	// <= cap: removing m1 alone leaves 200 (still over), so m2 must go
 	// too, leaving only m3's 100 bytes. nil protect: nothing exempted.
-	pruned, freed, err := gcStore(st, time.Time{}, 150, nil)
+	pruned, freed, err := gcStore(st, time.Time{}, 150, nil, gcOptions{})
 	if err != nil {
 		t.Fatalf("gcStore: %v", err)
 	}
@@ -367,7 +369,7 @@ func TestGcStoreNilProtectPrunesEvenNewestRowUnderSizeCap(t *testing.T) {
 
 	// cap=1, protect=nil: far smaller than even m2 (the newest row)
 	// alone, and nothing exempts it — both rows must go.
-	pruned, freed, err := gcStore(st, time.Time{}, 1, nil)
+	pruned, freed, err := gcStore(st, time.Time{}, 1, nil, gcOptions{})
 	if err != nil {
 		t.Fatalf("gcStore: %v", err)
 	}
@@ -405,7 +407,7 @@ func TestGcStoreProtectExemptsFromBothAgeAndSizePasses(t *testing.T) {
 	}
 
 	cutoff := time.Now().Add(time.Hour) // would prune m by age if unprotected
-	pruned, freed, err := gcStore(st, cutoff, 1, map[string]bool{m.ID: true})
+	pruned, freed, err := gcStore(st, cutoff, 1, map[string]bool{m.ID: true}, gcOptions{})
 	if err != nil {
 		t.Fatalf("gcStore: %v", err)
 	}
@@ -438,7 +440,7 @@ func TestGcStoreNilProtectStillPrunesByAge(t *testing.T) {
 	}
 
 	cutoff := time.Now().Add(time.Hour)
-	pruned, _, err := gcStore(st, cutoff, 0, nil)
+	pruned, _, err := gcStore(st, cutoff, 0, nil, gcOptions{})
 	if err != nil {
 		t.Fatalf("gcStore: %v", err)
 	}
@@ -473,7 +475,7 @@ func TestGcStoreRemovesOldOrphanedTmpButKeepsFreshOnes(t *testing.T) {
 	}
 	// freshTmp keeps its just-written mtime, well within tmpOrphanAge.
 
-	pruned, freed, err := gcStore(st, time.Time{}, 0, nil)
+	pruned, freed, err := gcStore(st, time.Time{}, 0, nil, gcOptions{cleanTmp: true})
 	if err != nil {
 		t.Fatalf("gcStore: %v", err)
 	}
@@ -517,6 +519,213 @@ func TestGcCommandPrintsSummaryLine(t *testing.T) {
 	}
 }
 
+func TestGcDryRunMatchesExecutionWithoutPruning(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("SSHAI_ROOT", root)
+	if err := os.WriteFile(filepath.Join(root, "config.toml"), []byte("retention_days = 7\nretention_max_bytes = 4\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st, err := artifact.OpenStore(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	now := time.Now()
+	byAge := saveGCFixture(t, st, now.AddDate(0, 0, -8), "old")
+	bySize := saveGCFixture(t, st, now.Add(-time.Hour), "larger")
+	kept := saveGCFixture(t, st, now, "live")
+	orphan := seedGCOldTmp(t, root, ".artifact-21.tmp")
+	unrelated := seedGCOldTmp(t, root, "unrelated.tmp")
+
+	var out, stderr bytes.Buffer
+	if rc := Gc([]string{"--dry-run"}, &out, &stderr); rc != 0 {
+		t.Fatalf("dry-run rc=%d, stderr=%s", rc, &stderr)
+	}
+	wantBytes := artifact.HumanBytes(int64(len("oldlargerorphan")))
+	if want := "would prune 2 artifacts, free " + wantBytes + "\n"; out.String() != want {
+		t.Fatalf("dry-run stdout=%q, want %q", &out, want)
+	}
+	for _, id := range []string{byAge, bySize, kept} {
+		_, path, err := st.Get(id)
+		if err != nil {
+			t.Fatalf("dry-run marked %s: %v", id, err)
+		}
+		if _, err := os.Stat(path); err != nil {
+			t.Fatalf("dry-run removed %s: %v", id, err)
+		}
+	}
+	if _, err := os.Stat(orphan); err != nil {
+		t.Fatalf("dry-run removed orphan: %v", err)
+	}
+	out.Reset()
+	if rc := Gc(nil, &out, &stderr); rc != 0 {
+		t.Fatalf("gc rc=%d, stderr=%s", rc, &stderr)
+	}
+	if want := "pruned 2 artifacts, freed " + wantBytes + "\n"; out.String() != want {
+		t.Fatalf("gc stdout=%q, want %q", &out, want)
+	}
+	for _, id := range []string{byAge, bySize} {
+		if _, _, err := st.Get(id); !errors.Is(err, artifact.ErrPruned) {
+			t.Fatalf("gc did not mark %s pruned: %v", id, err)
+		}
+	}
+	if _, _, err := st.Get(kept); err != nil {
+		t.Fatalf("gc marked retained artifact: %v", err)
+	}
+	if _, err := os.Stat(orphan); !os.IsNotExist(err) {
+		t.Fatalf("orphan remains: %v", err)
+	}
+	if _, err := os.Stat(unrelated); err != nil {
+		t.Fatalf("unrelated temp file was touched: %v", err)
+	}
+}
+
+func TestGcDryRunDoesNotInitializeMissingStore(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "not-created")
+	t.Setenv("SSHAI_ROOT", root)
+	var out, stderr bytes.Buffer
+	if rc := Gc([]string{"--dry-run"}, &out, &stderr); rc != 0 {
+		t.Fatalf("dry-run rc=%d, stderr=%s", rc, &stderr)
+	}
+	if _, err := os.Stat(root); !os.IsNotExist(err) {
+		t.Fatalf("dry-run initialized the store: %v", err)
+	}
+}
+
+func TestMaybeGCExpiresOldArtifactsBelowOrWithoutCap(t *testing.T) {
+	for name, cap := range map[string]int64{"below cap": 1 << 30, "no cap": 0} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			st, err := artifact.OpenStore(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer st.Close()
+			now := time.Now()
+			expired := saveGCFixture(t, st, now.Add(-time.Hour), "expired")
+			protected := saveGCFixture(t, st, now.Add(-time.Minute), "protected")
+			orphan := seedGCOldTmp(t, root, ".artifact-34.tmp")
+
+			var stderr bytes.Buffer
+			maybeGC(st, config.Config{RetentionDays: 0, RetentionMaxBytes: cap}, &stderr, map[string]bool{protected: true})
+			if _, _, err := st.Get(expired); !errors.Is(err, artifact.ErrPruned) {
+				t.Fatalf("expired artifact retained: %v (stderr=%q)", err, &stderr)
+			}
+			if _, path, err := st.Get(protected); err != nil {
+				t.Fatalf("protected artifact marked: %v", err)
+			} else if _, err := os.Stat(path); err != nil {
+				t.Fatalf("protected artifact deleted: %v", err)
+			}
+			if _, err := os.Stat(orphan); err != nil {
+				t.Fatalf("automatic GC removed explicit-only temp candidate: %v", err)
+			}
+		})
+	}
+}
+
+func TestGcRecoversAfterInterruptedFinalization(t *testing.T) {
+	root := t.TempDir()
+	st, err := artifact.OpenStore(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	now := time.Now()
+	first := saveGCFixture(t, st, now.Add(-2*time.Hour), "first")
+	second := saveGCFixture(t, st, now.Add(-time.Hour), "second")
+	if _, err := st.DB.Exec(`CREATE TRIGGER gc_failure BEFORE UPDATE OF pruned ON runs
+		WHEN NEW.pruned=1 AND OLD.key='second' BEGIN SELECT RAISE(FAIL,'gc fault'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := gcStore(st, now, 0, nil, gcOptions{}); err == nil || !strings.Contains(err.Error(), "gc fault") {
+		t.Fatalf("want injected finalization failure, got %v", err)
+	}
+	for _, id := range []string{first, second} {
+		if _, _, err := st.Get(id); !errors.Is(err, artifact.ErrPruned) {
+			t.Fatalf("interrupted GC exposed %s as live: %v", id, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(root, "art", first)); !os.IsNotExist(err) {
+		t.Fatalf("first artifact was not unlinked before failure: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "art", second)); err != nil {
+		t.Fatalf("second artifact was touched after failed update: %v", err)
+	}
+	if _, err := st.DB.Exec(`DROP TRIGGER gc_failure`); err != nil {
+		t.Fatal(err)
+	}
+	pruned, freed, err := gcStore(st, time.Time{}, 0, nil, gcOptions{})
+	if err != nil || pruned != 2 || freed != int64(len("second")) {
+		t.Fatalf("retry without active thresholds: pruned=%d freed=%d err=%v", pruned, freed, err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "art", second)); !os.IsNotExist(err) {
+		t.Fatalf("retry did not unlink second artifact: %v", err)
+	}
+}
+
+func TestGcDoesNotRemoveStaleTempWhileWriterIsActive(t *testing.T) {
+	root := t.TempDir()
+	st, err := artifact.OpenStore(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	writer, err := artifact.OpenStore(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Close()
+	st.DB.SetMaxOpenConns(1)
+	if _, err := st.DB.Exec(`PRAGMA busy_timeout=0`); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := writer.DB.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`CREATE TABLE active_writer (fixture INTEGER)`); err != nil {
+		t.Fatal(err)
+	}
+	path := seedGCOldTmp(t, root, ".artifact-55.tmp")
+	if _, _, err := gcStore(st, time.Time{}, 0, nil, gcOptions{cleanTmp: true}); err == nil {
+		t.Fatal("gc should fail with the writer lock held")
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("gc touched a live writer's temp file: %v", err)
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := gcStore(st, time.Time{}, 0, nil, gcOptions{cleanTmp: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("gc did not remove the now-orphaned temp: %v", err)
+	}
+}
+
+func saveGCFixture(t *testing.T, st *artifact.Store, ts time.Time, data string) string {
+	t.Helper()
+	m, err := st.Save(artifact.Meta{Host: "h", Ctx: "default", Command: data, Ts: ts}, data, []byte(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return m.ID
+}
+
+func seedGCOldTmp(t *testing.T, root, name string) string {
+	t.Helper()
+	path := filepath.Join(root, "art", name)
+	if err := os.WriteFile(path, []byte("orphan"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(path, old, old); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
 func TestGcCommandRejectsExtraArgs(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv("SSHAI_ROOT", root)

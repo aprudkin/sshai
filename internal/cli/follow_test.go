@@ -35,8 +35,11 @@ func (f *followTr) ExecStream(host, command string, stdin []byte, timeout time.D
 		}
 	}
 	sentinel := sentinelFromStdin(stdin)
-	env := base64.StdEncoding.EncodeToString([]byte("PATH=/usr/bin\x00"))
-	data := []byte(marker + "\nfirst\nsecond\n\n" + sentinel + "\n/tmp\n" + env + "\n")
+	data := []byte(marker + "\nfirst\nsecond\n\n" + sentinel + "\n")
+	if bytes.Contains(stdin, []byte("env -0")) {
+		env := base64.StdEncoding.EncodeToString([]byte("PATH=/usr/bin\x00"))
+		data = append(data, "/tmp\n"+env+"\n"...)
+	}
 	if f.delay > 0 {
 		out([]byte(marker + "\n"))
 		time.Sleep(f.delay)
@@ -279,5 +282,26 @@ func TestFollowValidation(t *testing.T) {
 	err.Reset()
 	if got := runWith(&followTr{}, []string{"--follow-interval", "2", "a", "--", "echo", "x"}, &out, &err); got != exitUsage || !strings.Contains(err.String(), "requires --follow") {
 		t.Fatalf("rc=%d stderr=%q", got, err.String())
+	}
+}
+
+func TestFollowJSONV2ResultOutFailureKeepsRedactedResult(t *testing.T) {
+	prepareFollowHost(t, t.TempDir())
+	var stdout, stderr bytes.Buffer
+	rc := runWith(&followTr{rc: 7}, []string{
+		"--follow", "--result-format=json-v2", "--result-out", t.TempDir(),
+		"h", "--", "echo", "command-secret",
+	}, &stdout, &stderr)
+	if rc != exitUsage || !json.Valid(stdout.Bytes()) || strings.Contains(stdout.String(), "command-secret") {
+		t.Fatalf("rc=%d stdout=%q stderr=%q", rc, stdout.String(), stderr.String())
+	}
+	events := followEvents(t, &stderr)
+	completed := events[len(events)-1]
+	outcome := completed["outcome"].(map[string]any)
+	if completed["type"] != "completed" || completed["process_exit"] != float64(exitUsage) || !strings.Contains(completed["diagnostics"].(string), "--result-out") {
+		t.Fatalf("missing terminal publication failure: %v", completed)
+	}
+	if _, hasCommand := outcome["command"]; hasCommand || outcome["status"] != "remote_nonzero" || outcome["exit"] != float64(7) {
+		t.Fatalf("wrong completed outcome: %v", outcome)
 	}
 }

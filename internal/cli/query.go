@@ -7,13 +7,12 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"os"
 	"os/exec"
 	"unicode/utf8"
 
 	"github.com/aprudkin/sshai/internal/artifact"
 	"github.com/aprudkin/sshai/internal/config"
-	"github.com/pmezard/go-difflib/difflib"
+	"github.com/aprudkin/sshai/internal/delta"
 )
 
 // defaultQueryBudget is q/diff's own --budget default (500 tokens). This is
@@ -21,40 +20,55 @@ import (
 // is `run`'s output budget and could diverge from this one in the future) —
 // per the task brief, "this is q's own default, independent of config's run
 // budget".
-const defaultQueryBudget = 500
+const (
+	defaultQueryBudget = 500
+	maxQueryBudget     = 1 << 18 // At four bytes per token, 1 MiB per stream.
+	clipSuffix         = "\n… [output clipped at budget — raw tool output preserved nowhere, rerun with --budget N]"
+)
 
-// clipSuffix is appended verbatim (per the task brief) when trimToBudget
-// clips output. The trailing "N" is literal, not a substituted number: it
-// tells the caller which flag to use, not what value would have avoided the
-// clip.
-const clipSuffix = "\n… [output clipped at budget — raw tool output preserved nowhere, rerun with --budget N]"
+func validQueryBudget(command string, tokens int, stderr io.Writer) bool {
+	if tokens >= 1 && tokens <= maxQueryBudget {
+		return true
+	}
+	fmt.Fprintf(stderr, "%s: --budget must be between 1 and %d tokens\n", command, maxQueryBudget)
+	return false
+}
 
-// trimToBudget truncates s to approximately budgetTokens tokens (using
-// artifact.EstTokens's own ~4-bytes-per-token estimate, inverted) and
-// appends clipSuffix when truncation happened. It is a small local helper
-// rather than a reuse of artifact.RenderPassport's trimmer: that function is
-// passport-shaped (status line + tail3 fallback for command output baked
-// into a run's own artifact) and does not fit trimming arbitrary local-tool
-// stdout/stderr for q/diff.
-func trimToBudget(s string, budgetTokens int) string {
-	if budgetTokens <= 0 || artifact.EstTokens([]byte(s)) <= budgetTokens {
-		return s
+// queryOutput retains only a prefix. A full Write count keeps exec's copy
+// goroutine draining the pipe even after the retained output stops growing.
+type queryOutput struct {
+	buf     bytes.Buffer
+	limit   int
+	clipped bool
+}
+
+func (o *queryOutput) Write(p []byte) (int, error) {
+	n := min(len(p), o.limit-o.buf.Len())
+	if n > 0 {
+		_, _ = o.buf.Write(p[:n])
 	}
-	maxBytes := budgetTokens * 4
-	if maxBytes > len(s) {
-		maxBytes = len(s)
+	o.clipped = o.clipped || n < len(p)
+	return len(p), nil
+}
+
+func (o *queryOutput) writeTo(w io.Writer) {
+	p := o.buf.Bytes()
+	if o.clipped && len(p) > 0 {
+		// Drop an incomplete final rune without rewriting the retained bytes.
+		start := len(p) - 1
+		for start > 0 && len(p)-start < utf8.UTFMax && !utf8.RuneStart(p[start]) {
+			start--
+		}
+		if !utf8.FullRune(p[start:]) {
+			p = p[:start]
+		}
 	}
-	if maxBytes < 0 {
-		maxBytes = 0
+	if len(p) > 0 {
+		_, _ = w.Write(p)
 	}
-	// This tool's remote output can be arbitrary UTF-8 (Cyrillic hostnames,
-	// pwsh CLIXML, etc.), so a raw byte cut can land mid-rune. Back off to
-	// the start of the rune straddling the cut — never forward, so the
-	// result never exceeds the requested budget by even one byte.
-	for maxBytes > 0 && maxBytes < len(s) && !utf8.RuneStart(s[maxBytes]) {
-		maxBytes--
+	if o.clipped {
+		_, _ = io.WriteString(w, clipSuffix)
 	}
-	return s[:maxBytes] + clipSuffix
 }
 
 // resolveArtifact opens the store's root and resolves id to its artifact
@@ -100,16 +114,15 @@ func openQueryStore() (*artifact.Store, error) {
 // artifact's local file path and runs tool locally against it, with the
 // path appended as tool's final argument, so an agent can grep/jq/awk a
 // stored artifact without ever pulling its raw bytes back into context.
-// stdout and stderr are each budget-trimmed independently (see
-// trimToBudget) and the local tool's own exit code is mirrored — except
-// when the tool binary itself cannot be found (exit 96, per the reserved
-// usage code).
+// Only a bounded prefix of each stream is retained; both pipes are drained.
+// Normal exit codes are mirrored. If the tool cannot start or dies from a
+// signal, Q reports exit 96.
 func Q(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("q", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	budget := fs.Int("budget", defaultQueryBudget, "output budget in tokens (~bytes/4)")
 
-	if err := fs.Parse(args); err != nil {
+	if err := fs.Parse(args); err != nil || !validQueryBudget("q", *budget, stderr) {
 		return exitUsage
 	}
 
@@ -145,14 +158,14 @@ func Q(args []string, stdout, stderr io.Writer) int {
 	// first so the caller-supplied slice is never mutated by append.
 	fullArgs := append(append([]string{}, toolArgs...), path)
 	cmd := exec.Command(toolPath, fullArgs...) // #nosec G204 -- explicit q tool invocation uses LookPath and no shell.
-	var outBuf, errBuf bytes.Buffer
+	outBuf, errBuf := queryOutput{limit: *budget * 4}, queryOutput{limit: *budget * 4}
 	cmd.Stdout = &outBuf
 	cmd.Stderr = &errBuf
 
 	runErr := cmd.Run()
 
-	_, _ = io.WriteString(stdout, trimToBudget(outBuf.String(), *budget))
-	_, _ = io.WriteString(stderr, trimToBudget(errBuf.String(), *budget))
+	outBuf.writeTo(stdout)
+	errBuf.writeTo(stderr)
 
 	if runErr == nil {
 		return 0
@@ -179,18 +192,14 @@ func Q(args []string, stdout, stderr io.Writer) int {
 	return exitUsage
 }
 
-// Diff implements `sshai diff <id1> <id2>`: it reads both artifacts'
-// bytes, unified-diffs them locally with go-difflib, budget-trims the
-// result, and prints it. Two artifacts with identical content produce an
-// empty diff (go-difflib's own behavior — GetGroupedOpCodes returns no
-// groups when every line matches), which is reported as the friendlier
-// "no difference" rather than a blank line.
+// Diff renders a budgeted unified diff between stored artifacts, or reports
+// "no difference". Differing inputs must fit delta's size and line limits.
 func Diff(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("diff", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	budget := fs.Int("budget", defaultQueryBudget, "output budget in tokens (~bytes/4)")
 
-	if err := fs.Parse(args); err != nil {
+	if err := fs.Parse(args); err != nil || !validQueryBudget("diff", *budget, stderr) {
 		return exitUsage
 	}
 
@@ -217,26 +226,9 @@ func Diff(args []string, stdout, stderr io.Writer) int {
 		return exitUsage
 	}
 
-	data1, err := os.ReadFile(path1) // #nosec G304 -- path1 is resolved from the local artifact database, not command text.
-	if err != nil {
-		fmt.Fprintf(stderr, "diff: read artifact %s: %v\n", id1, err)
-		return exitUsage
-	}
-	data2, err := os.ReadFile(path2) // #nosec G304 -- path2 is resolved from the local artifact database, not command text.
-	if err != nil {
-		fmt.Fprintf(stderr, "diff: read artifact %s: %v\n", id2, err)
-		return exitUsage
-	}
-
-	diffText, err := difflib.GetUnifiedDiffString(difflib.UnifiedDiff{
-		A:        linesOf(data1),
-		B:        linesOf(data2),
-		FromFile: id1,
-		ToFile:   id2,
-		Context:  3,
-	})
-	if err != nil {
-		fmt.Fprintf(stderr, "diff: compute diff: %v\n", err)
+	out := queryOutput{limit: *budget * 4}
+	if err := delta.DiffFiles(&out, path1, path2, id1, id2); err != nil {
+		fmt.Fprintf(stderr, "diff: %v\n", err)
 		return exitUsage
 	}
 
@@ -258,7 +250,7 @@ func Diff(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "shell-state: %s=%s %s=%s\n", id1, mode1, id2, mode2)
 	}
 
-	if diffText == "" {
+	if out.buf.Len() == 0 {
 		fmt.Fprintln(stdout, "no difference")
 		return 0
 	}
@@ -269,12 +261,6 @@ func Diff(args []string, stdout, stderr io.Writer) int {
 	// on a non-empty diff will not get it. If that distinction ever
 	// matters to a caller, it's already visible in the output itself
 	// ("no difference" line vs. a printed diff).
-	_, _ = io.WriteString(stdout, trimToBudget(diffText, *budget))
+	out.writeTo(stdout)
 	return 0
-}
-
-// linesOf splits an artifact's raw bytes into difflib's expected line
-// form (each element keeps its trailing "\n", per difflib.SplitLines).
-func linesOf(data []byte) []string {
-	return difflib.SplitLines(string(data))
 }
