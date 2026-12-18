@@ -33,7 +33,7 @@ func TestFactsRoundTrip(t *testing.T) {
 
 func TestLoadFactsInvalidatesLegacyWindowsProbe(t *testing.T) {
 	root := t.TempDir()
-	legacy := Facts{OS: "windows", Shell: shell.PwshDefaultShell, Form: "cmd"}
+	legacy := Facts{OS: "windows", Shell: shell.PwshDefaultShell, Form: "cmd", WindowsProbeVersion: 3}
 	if err := writeJSON(factsPath(root, "h1"), legacy); err != nil {
 		t.Fatal(err)
 	}
@@ -304,7 +304,7 @@ func TestProbe(t *testing.T) {
 			responses: []fakeResp{
 				{res: transport.Result{ExitCode: 1, Output: []byte("command not found")}},
 				{res: transport.Result{ExitCode: 1, Output: []byte("ParserError: Unexpected token")}},
-				{res: transport.Result{ExitCode: 0, Output: []byte("")}},
+				{res: transport.Result{Output: []byte("SSH banner\r\nSSHAI_WINDOWS_READY\r\n")}},
 			},
 			want: Facts{OS: "windows", Shell: pwshShell, Form: "pwsh"},
 			// Independent evidence that Probe actually issued the
@@ -350,7 +350,7 @@ func TestProbe(t *testing.T) {
 				{res: transport.Result{ExitCode: 1, Output: []byte("command not found")}},
 				{res: transport.Result{ExitCode: 1, Output: []byte(`"C:\Program" is not recognized as an internal or external command`)}},
 				{res: transport.Result{ExitCode: 1, Output: []byte(`& was unexpected at this time.`)}},
-				{res: transport.Result{ExitCode: 0, Output: []byte("")}},
+				{res: transport.Result{Output: []byte("SSHAI_WINDOWS_READY\n")}},
 			},
 			want:          Facts{OS: "windows", Shell: shell.WindowsPowerShellShell, Form: "cmd"},
 			allowFallback: true,
@@ -385,6 +385,16 @@ func TestProbe(t *testing.T) {
 					}
 				}
 			},
+		},
+		{
+			name: "windows, empty success and diagnostic echo do not confirm setup",
+			responses: []fakeResp{
+				{res: transport.Result{ExitCode: 1, Output: []byte("command not found")}},
+				{},
+				{res: transport.Result{Output: []byte("Unexpected token 'SSHAI_WINDOWS_READY'\n")}},
+			},
+			wantErr:   true,
+			wantSetup: true,
 		},
 		{
 			// If no Windows PowerShell candidate can create the scratch

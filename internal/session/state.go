@@ -2,6 +2,7 @@
 package session
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -26,7 +27,7 @@ type Facts struct {
 	WindowsProbeVersion int    `json:"windows_probe_version,omitempty"`
 }
 
-const currentWindowsProbeVersion = 3
+const currentWindowsProbeVersion = 4
 
 var stateComponentRe = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
 
@@ -238,9 +239,9 @@ const (
 	RemoteSetupDiagnostic = "Windows shell setup failed"
 )
 
-// RemoteSetupError reports an exhausted Windows shell setup probe. It is
-// deliberately distinct from a transport failure: SSH worked, but no supported
-// PowerShell invocation could create the required remote scratch directory.
+// RemoteSetupError reports that a required Windows shell could not be established,
+// either because the host is not Windows or no PowerShell invocation confirmed
+// the required remote scratch directory. It is distinct from a transport failure.
 type RemoteSetupError struct{ Class string }
 
 func (e *RemoteSetupError) Error() string { return "remote setup failed: " + e.Class }
@@ -255,9 +256,10 @@ func (e *RemoteSetupError) Diagnostic() string { return RemoteSetupDiagnostic }
 // first: an honest exit 0 whose output contains "Linux", "Darwin", or "BSD"
 // is treated as Linux family. Any other outcome falls through to the Windows
 // path. The Windows path creates the remote scratch dir (shell.RemoteDir) via
-// New-Item, trying PowerShell executable candidates and invocation forms until
-// one command succeeds. A transport failure is returned immediately. If no
-// candidate can create the scratch dir, Probe returns RemoteSetupError instead
+// New-Item and verifies that the path is a directory. It tries PowerShell
+// executable candidates and invocation forms until one explicitly confirms
+// success. A transport failure is returned immediately. If no candidate
+// confirms the scratch dir, Probe returns RemoteSetupError instead
 // of saving a guessed shell form or retaining remote setup output. All candidates
 // share timeout; no later candidate starts after that budget expires.
 func Probe(tr transport.Transport, host, pwshShell string, allowWindowsPowerShellFallback bool, timeout time.Duration) (Facts, error) {
@@ -285,7 +287,10 @@ func Probe(tr transport.Transport, host, pwshShell string, allowWindowsPowerShel
 		candidates = append(candidates, shell.WindowsPowerShellShell)
 	}
 
-	tail := `-NoProfile -Command "New-Item -ItemType Directory -Force -Path '` + shell.RemoteDir + `' | Out-Null"`
+	const ready = "SSHAI_WINDOWS_READY"
+	const tail = `-NoProfile -Command "try { New-Item -ItemType Directory -Force -Path '` + shell.RemoteDir + `' -ErrorAction Stop | Out-Null; ` +
+		`if (-not (Test-Path -LiteralPath '` + shell.RemoteDir + `' -PathType Container -ErrorAction Stop)) { exit 1 }; ` +
+		`Write-Output '` + ready + `' } catch { exit 1 }"`
 	for _, candidate := range candidates {
 		for _, form := range []string{"cmd", "pwsh"} {
 			cmd := shell.PwshInvocation(form, candidate, tail)
@@ -293,8 +298,15 @@ func Probe(tr transport.Transport, host, pwshShell string, allowWindowsPowerShel
 			if err != nil {
 				return Facts{}, err
 			}
-			if res.ExitCode == 0 {
-				return Facts{OS: "windows", Shell: candidate, Form: form}, nil
+			if res.ExitCode != 0 || res.Truncated {
+				continue
+			}
+			// SSH combines stdout and stderr. Match a complete confirmation
+			// line rather than treating an empty exit-zero response as success.
+			for line := range bytes.SplitSeq(res.Output, []byte{'\n'}) {
+				if string(bytes.TrimSpace(line)) == ready {
+					return Facts{OS: "windows", Shell: candidate, Form: form}, nil
+				}
 			}
 		}
 	}

@@ -199,10 +199,15 @@ func runArgsWithStore(args []string, stdout, stderr io.Writer, tr transport.Tran
 		return exitUsage
 	}
 
-	posixShellSet := false
+	var posixShellSet, powerShellHostSet, followIntervalSet bool
 	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "posix-shell" {
+		switch f.Name {
+		case "posix-shell":
 			posixShellSet = true
+		case "powershell-host":
+			powerShellHostSet = true
+		case "follow-interval":
+			followIntervalSet = true
 		}
 	})
 	if *parallel < 1 {
@@ -217,12 +222,6 @@ func runArgsWithStore(args []string, stdout, stderr io.Writer, tr transport.Tran
 		fmt.Fprintln(stderr, "run: --follow-interval must be at least 1")
 		return exitUsage
 	}
-	followIntervalSet := false
-	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "follow-interval" {
-			followIntervalSet = true
-		}
-	})
 	if followIntervalSet && !*follow {
 		fmt.Fprintln(stderr, "run: --follow-interval requires --follow")
 		return exitUsage
@@ -231,7 +230,7 @@ func runArgsWithStore(args []string, stdout, stderr io.Writer, tr transport.Tran
 		fmt.Fprintln(stderr, "run: --result-out requires --result-format=json or json-v2")
 		return exitUsage
 	}
-	if _, ok := powerShellExecutable(*powerShellHost); !ok {
+	if _, ok := powerShellExecutable(*powerShellHost); !ok || (powerShellHostSet && *powerShellHost == "") {
 		fmt.Fprintf(stderr, "run: invalid --powershell-host=%q (want pwsh or windows-powershell)\n", *powerShellHost)
 		return exitUsage
 	}
@@ -698,14 +697,15 @@ func runHost(deps Deps, opts Opts, stdout, stderr io.Writer) RunOutcome {
 		fmt.Fprintf(stderr, "run: load facts for %s: %v\n", opts.Host, err)
 		return newInternalFailureOutcome(exitUsage)
 	}
+	explicitPowerShell := opts.PowerShellHost != ""
 	// A forced Windows selection is evidence for that executable only.
 	// Re-probe a different selection before uploading any user script.
-	if !ok || (facts.OS == "windows" && ((opts.PowerShellHost == "" && facts.ExplicitOnly) ||
-		(opts.PowerShellHost != "" && facts.Shell != selectedPowerShell))) {
+	if !ok || (facts.OS == "windows" && ((!explicitPowerShell && facts.ExplicitOnly) ||
+		(explicitPowerShell && facts.Shell != selectedPowerShell))) {
 		var remaining time.Duration
 		remaining, err = transport.Remaining(deadline)
 		if err == nil {
-			facts, err = session.Probe(deps.Tr, opts.Host, selectedPowerShell, opts.PowerShellHost == "", remaining)
+			facts, err = session.Probe(deps.Tr, opts.Host, selectedPowerShell, !explicitPowerShell, remaining)
 		}
 		if err != nil {
 			if se, isSetup := asRemoteSetupError(err); isSetup {
@@ -717,11 +717,14 @@ func runHost(deps Deps, opts Opts, stdout, stderr io.Writer) RunOutcome {
 			fmt.Fprintf(stderr, "run: probe %s: %v\n", opts.Host, err)
 			return newInternalFailureOutcome(exitUsage)
 		}
-		facts.ExplicitOnly = facts.OS == "windows" && opts.PowerShellHost != ""
+		facts.ExplicitOnly = facts.OS == "windows" && explicitPowerShell
 		if err := session.SaveFacts(root, opts.Host, facts); err != nil {
 			fmt.Fprintf(stderr, "run: save facts for %s: %v\n", opts.Host, err)
 			return newInternalFailureOutcome(exitUsage)
 		}
+	}
+	if explicitPowerShell && facts.OS != "windows" {
+		return handleSetupError(deps, opts, &session.RemoteSetupError{Class: session.RemoteSetupWindowsShell}, time.Since(start).Milliseconds(), stdout, stderr)
 	}
 
 	var state shellStateLifecycle

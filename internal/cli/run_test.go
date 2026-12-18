@@ -145,9 +145,10 @@ func TestRunProbeTransportErrorProducesTransportErrorPassport(t *testing.T) {
 
 // pwshTr records each upload and simulates a PowerShell DefaultShell.
 type pwshTr struct {
-	putPaths []string
-	lastCmd  string
-	sentinel string
+	putPaths   []string
+	probeCalls []string
+	lastCmd    string
+	sentinel   string
 }
 
 func (f *pwshTr) Put(host, localPath, remotePath string, _ time.Duration) error {
@@ -161,11 +162,15 @@ func (f *pwshTr) Put(host, localPath, remotePath string, _ time.Duration) error 
 }
 
 func (f *pwshTr) Exec(host, cmd string, stdin []byte, _ time.Duration) (transport.Result, error) {
+	setup := strings.Contains(cmd, "New-Item")
+	if setup {
+		f.probeCalls = append(f.probeCalls, cmd)
+	}
 	if cmd == "uname -s" || !strings.HasPrefix(cmd, "& ") {
 		return transport.Result{ExitCode: 1}, nil
 	}
-	if strings.Contains(cmd, "New-Item") {
-		return transport.Result{}, nil
+	if setup {
+		return transport.Result{Output: []byte("SSHAI_WINDOWS_READY\r\n")}, nil
 	}
 	f.lastCmd = cmd
 	env := base64.StdEncoding.EncodeToString([]byte("PATH=/usr/bin"))
@@ -282,9 +287,10 @@ func TestRunWindowsBodySelectsPowerShellHost(t *testing.T) {
 		name       string
 		selector   string
 		executable string
+		cached     string
 	}{
-		{name: "PowerShell 7", selector: powerShellHostPwsh, executable: shell.PwshDefaultShell},
-		{name: "Windows PowerShell 5.1", selector: powerShellHostWindowsPowerShell, executable: shell.WindowsPowerShellShell},
+		{name: "PowerShell 7", selector: powerShellHostPwsh, executable: shell.PwshDefaultShell, cached: shell.WindowsPowerShellShell},
+		{name: "Windows PowerShell 5.1", selector: powerShellHostWindowsPowerShell, executable: shell.WindowsPowerShellShell, cached: shell.PwshDefaultShell},
 	}
 
 	for _, tt := range tests {
@@ -292,7 +298,7 @@ func TestRunWindowsBodySelectsPowerShellHost(t *testing.T) {
 			root := t.TempDir()
 			t.Setenv("SSHAI_ROOT", root)
 			if err := session.SaveFacts(root, "sccm01", session.Facts{
-				OS: "windows", Shell: shell.PwshDefaultShell, Form: "pwsh",
+				OS: "windows", Shell: tt.cached, Form: "pwsh",
 			}); err != nil {
 				t.Fatalf("SaveFacts: %v", err)
 			}
@@ -312,6 +318,14 @@ func TestRunWindowsBodySelectsPowerShellHost(t *testing.T) {
 				t.Fatalf("rc=%d stderr=%s", rc, errB.String())
 			}
 
+			if len(f.probeCalls) != 2 {
+				t.Fatalf("expected one probe per invocation form, got %q", f.probeCalls)
+			}
+			for _, call := range f.probeCalls {
+				if !strings.HasPrefix(strings.TrimPrefix(call, "& "), `"`+tt.executable+`" `) {
+					t.Fatalf("probe did not select %s: %q", tt.name, call)
+				}
+			}
 			if len(f.putPaths) != 1 {
 				t.Fatalf("expected one upload, got %v", f.putPaths)
 			}
@@ -375,13 +389,15 @@ func TestRunWindowsIgnoresPOSIXShell(t *testing.T) {
 
 func TestRunRejectsInvalidPowerShellHost(t *testing.T) {
 	t.Setenv("SSHAI_ROOT", t.TempDir())
-	var out, errB bytes.Buffer
-	rc := runWith(&fakeTr{}, []string{"--powershell-host", "powershell", "h1", "--", "true"}, &out, &errB)
-	if rc != exitUsage {
-		t.Fatalf("rc=%d, want %d", rc, exitUsage)
-	}
-	if !strings.Contains(errB.String(), `invalid --powershell-host="powershell"`) {
-		t.Fatalf("stderr=%q", errB.String())
+	for _, selector := range []string{"powershell", ""} {
+		var out, errB bytes.Buffer
+		rc := runWith(&fakeTr{}, []string{"--powershell-host", selector, "h1", "--", "true"}, &out, &errB)
+		if rc != exitUsage {
+			t.Fatalf("selector %q: rc=%d, want %d", selector, rc, exitUsage)
+		}
+		if !strings.Contains(errB.String(), fmt.Sprintf("invalid --powershell-host=%q", selector)) {
+			t.Fatalf("stderr=%q", errB.String())
+		}
 	}
 }
 

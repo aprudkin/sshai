@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/aprudkin/sshai/internal/artifact"
@@ -178,29 +179,34 @@ func TestRemoteFailureEvidence(t *testing.T) {
 func TestFailureEvidenceBeforeBodyDispatch(t *testing.T) {
 	for _, phase := range []string{"probe", "stage", "cached-linux"} {
 		t.Run(phase, func(t *testing.T) {
-			store := openOutcomeTestStore(t, t.TempDir())
 			timeout := 10 * time.Millisecond
+			root := t.TempDir()
 			if phase != "probe" {
 				osName := "windows"
 				if phase == "cached-linux" {
 					osName, timeout = "linux", 0
 				}
-				if err := session.SaveFacts(store.Root, "host01", session.Facts{OS: osName, Shell: shell.PwshDefaultShell, Form: "cmd"}); err != nil {
+				if err := session.SaveFacts(root, "host01", session.Facts{OS: osName, Shell: shell.PwshDefaultShell, Form: "cmd"}); err != nil {
 					t.Fatal(err)
 				}
 			}
-			var out, errOut bytes.Buffer
-			outcome := runHost(Deps{Tr: &expiredPhaseTr{phase: phase}, Store: store}, Opts{Host: "host01", Ctx: "test", Command: "synthetic body", Timeout: timeout}, &out, &errOut)
-			meta, _, err := store.Get(outcome.ArtifactID())
-			if err != nil {
-				t.Fatal(err)
-			}
-			var entry map[string]any
-			encoded, _ := json.Marshal(artifact.ResultEntryForMeta(store.Root, meta))
-			if err := json.Unmarshal(encoded, &entry); err != nil {
-				t.Fatal(err)
-			}
-			assertFailureEvidence(t, entry, "exec", "not_started")
+			// Only the transport advances time; local staging must not use up
+			// the budget before the simulated late response.
+			synctest.Test(t, func(t *testing.T) {
+				store := openOutcomeTestStore(t, root)
+				var out, errOut bytes.Buffer
+				outcome := runHost(Deps{Tr: &expiredPhaseTr{phase: phase}, Store: store}, Opts{Host: "host01", Ctx: "test", Command: "synthetic body", Timeout: timeout}, &out, &errOut)
+				meta, _, err := store.Get(outcome.ArtifactID())
+				if err != nil {
+					t.Fatal(err)
+				}
+				var entry map[string]any
+				encoded, _ := json.Marshal(artifact.ResultEntryForMeta(store.Root, meta))
+				if err := json.Unmarshal(encoded, &entry); err != nil {
+					t.Fatal(err)
+				}
+				assertFailureEvidence(t, entry, "exec", "not_started")
+			})
 		})
 	}
 }

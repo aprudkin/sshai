@@ -65,7 +65,7 @@ This is not a shell parser, a sandbox, or proof that an allowed command
 cannot change remote state. Use remote permissions to enforce access.
 
 Saved results use a compact passport, not raw output: a status line carrying
-exactly one of exit=N, setup-error=windows-shell, or transport-error=R, then "file=<path>" pointing
+exactly one of exit=N, setup-error=R, or transport-error=R, then "file=<path>" pointing
 at the captured result on disk, then either the full captured body (when
 it fits the budget) or a suffix of its last 3 lines ("tail3:"). The body
 preview is bounded to 4 bytes per budget token, clipping at UTF-8 boundaries;
@@ -103,11 +103,14 @@ Flags:
                       on OpenWrt. Bash remains the default when omitted;
                       Windows hosts are unaffected
   --powershell-host HOST
-                      explicitly require "pwsh" (PowerShell 7) or
+                      require a Windows target and "pwsh" (PowerShell 7) or
                       "windows-powershell" (Windows PowerShell 5.1).
-                      When omitted, prefer PowerShell 7 and fall back to 5.1
-                      if unavailable. An explicit selection does not change
-                      later automatic selection or affect Linux hosts
+                      Unix facts, including cached facts, cause setup_failure
+                      in JSON v2 (failure_phase=probe, remote_completion=not_started);
+                      the body is not sent to Bash or any other shell.
+                      When omitted on Windows, prefer PowerShell 7 and fall
+                      back to 5.1 if unavailable. An explicit selection does
+                      not change later automatic selection
   --no-shell-state    on Linux (Bash or POSIX) and Windows (PowerShell 7 or 5.1),
                       skip cwd/env replay and capture, including baseline
                       reads/writes. Leave existing snapshots unchanged,
@@ -149,7 +152,7 @@ Flags:
   --ctx NAME          named state context: cwd and env persist per
                       (host, ctx) between calls; default $SSHAI_CTX or
                       "default"
-  --result-format FORMAT  "human" (default), "json" (unchanged schema_version=v1),
+  --result-format FORMAT  "human" (default), "json" (schema_version=v1),
                           or "json-v2" (schema_version=v2). JSON uses one stdout
                           envelope without human previews. V1 runs describes saved
                           artifacts; unsaved outcomes are not rows. V2 has a
@@ -215,8 +218,9 @@ A single ordinary command result mirrors the remote command's exit code.
 Fan-out uses a batch exit, not the exit of every host; inspect each result.
 Reserved: 96 usage or internal error, 97 policy denied (host marked readonly,
 command not on the allowlist), 98 transport error (delivery or observation
-failed; execution may have occurred), 99 Windows shell setup error (SSH
-connected but neither supported PowerShell setup form worked). A genuine remote
+failed; execution may have occurred), 99 remote setup error (for example,
+a Unix target with an explicit PowerShell host or failed PowerShell setup).
+A genuine remote
 exit of 96/97/98/99 is never confused with these: the status line's exit=N,
 setup-error=R, or transport-error=R is the source of truth, not the process
 exit code alone.
@@ -295,6 +299,11 @@ valid describes integrity and the optional host match. command_succeeded
 means recorded exit 0 with no recorded execution errors; it does not
 imply integrity or complete capture. Exit 0 requires both and no truncation.
 Exit 1 is failed or unavailable verification; exit 96 is incorrect usage.
+
+For a new saved run, run JSON (v1 or v2) and receipt.ts use the same RFC 3339
+UTC timestamp to whole seconds. Older run JSON may include fractional seconds
+that were dropped at storage time. Truncate those timestamps to whole seconds
+before comparing; still match id, host, bytes and SHA-256 and check the report.
 
 Example: sshai verify a123 --host web01 --json
 `,

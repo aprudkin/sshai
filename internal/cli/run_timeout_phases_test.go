@@ -18,6 +18,7 @@ import (
 // Catches a fresh upload/exec budget, cached-path bypasses, and loss of elapsed
 // probing time in saved results or the follow completion envelope.
 func TestWindowsRemoteBudget(t *testing.T) {
+	ready := transport.Result{Output: []byte("SSHAI_WINDOWS_READY\r\n")}
 	for _, tc := range []struct {
 		name   string
 		cached bool
@@ -31,18 +32,18 @@ func TestWindowsRemoteBudget(t *testing.T) {
 		}, exitTransport},
 		{"uncached-stage-timeout", false, []remoteBudgetStep{
 			{"probe", 30 * time.Millisecond, transport.Result{ExitCode: 1}},
-			{"setup", 30 * time.Millisecond, transport.Result{}},
+			{"setup", 30 * time.Millisecond, ready},
 			{"stage", 60 * time.Millisecond, transport.Result{}},
 		}, exitTransport},
 		{"uncached-exec-timeout", false, []remoteBudgetStep{
 			{"probe", 20 * time.Millisecond, transport.Result{ExitCode: 1}},
-			{"setup", 20 * time.Millisecond, transport.Result{}},
+			{"setup", 20 * time.Millisecond, ready},
 			{"stage", 20 * time.Millisecond, transport.Result{}},
 			{"exec", 60 * time.Millisecond, transport.Result{}},
 		}, exitTransport},
 		{"uncached-success", false, []remoteBudgetStep{
 			{"probe", 10 * time.Millisecond, transport.Result{ExitCode: 1}},
-			{"setup", 10 * time.Millisecond, transport.Result{}},
+			{"setup", 10 * time.Millisecond, ready},
 			{"stage", 10 * time.Millisecond, transport.Result{}},
 			{"exec", 10 * time.Millisecond, transport.Result{Output: []byte("done\n")}},
 		}, 0},

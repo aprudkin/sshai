@@ -177,6 +177,8 @@ func runColumnExists(db *sql.DB, want string) (bool, error) {
 // row is updated with that art_id before the artifact file is written. The
 // returned Meta has ID, Bytes, Lines and SHA256 populated.
 func (s *Store) Save(m Meta, key string, data []byte) (Meta, error) {
+	// Publish exactly the UTC second stored in the index, including in live receipts.
+	m.Ts = m.Ts.UTC().Truncate(time.Second)
 	m.FailurePhase, m.RemoteCompletion = failureEvidence(m)
 	m.Bytes = int64(len(data))
 	m.Lines = countLines(data)
@@ -192,7 +194,7 @@ func (s *Store) Save(m Meta, key string, data []byte) (Meta, error) {
 	res, err := tx.Exec(
 		`INSERT INTO runs (ts,host,ctx,command,key,exit,transport_error,transport_diagnostic,setup_error,setup_diagnostic,local_error,failure_phase,remote_completion,accepted_host_key_algorithm,accepted_host_key_fingerprint,bytes,lines,sha256,duration_ms,truncated,binary,delta_base,shell_state_mode,interpreter)
 		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-		m.Ts.UTC().Format(time.RFC3339), m.Host, m.Ctx, m.Command, key, m.Exit, m.TransportErr, m.TransportDiagnostic, m.SetupErr, m.SetupDiagnostic, m.LocalError, m.FailurePhase, m.RemoteCompletion,
+		m.Ts.Format(time.RFC3339), m.Host, m.Ctx, m.Command, key, m.Exit, m.TransportErr, m.TransportDiagnostic, m.SetupErr, m.SetupDiagnostic, m.LocalError, m.FailurePhase, m.RemoteCompletion,
 		m.AcceptedHostKeyAlgorithm, m.AcceptedHostKeyFingerprint, m.Bytes, m.Lines, m.SHA256, m.DurationMs,
 		boolToInt(m.Truncated), boolToInt(m.Binary), m.DeltaBase, m.ShellStateMode, m.Interpreter,
 	)

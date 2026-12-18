@@ -158,9 +158,12 @@ fallback, or select Windows PowerShell 5.1 when a command requires it:
 sshai run --powershell-host windows-powershell --body-file check.ps1 sccm01
 ```
 
-An explicit PowerShell selection does not change automatic selection for later runs. Remote
-PowerShell stages each script at a unique path and attempts to remove it after the run. A crash,
-timeout, or lost connection can leave files behind; local `gc` cannot remove them.
+`--powershell-host` requires a Windows target. If SSH discovery or cached host facts identify
+a target as Unix, the body is not sent to Bash or any other shell. The `json-v2` result for that
+target reports `status=setup_failure`, `failure_phase=probe`, and `remote_completion=not_started`.
+The flag does not change automatic selection for later runs. Remote PowerShell stages each
+script at a unique path and attempts to remove it after the run. A crash, timeout, or lost
+connection can leave files behind; local `gc` cannot remove them.
 
 Remote runs are stateful by default: they replay and capture working-directory and environment
 state for the selected context. If a saved working directory cannot be restored, the body does
@@ -188,8 +191,8 @@ sshai run --proxy-jump=none direct01 -- uname -a
 For new automation, use `json-v2`. The `runs` array has one entry per target in input order,
 including failures without a saved artifact. Check each entry's `status` and whether it has an
 artifact ID; `exit` is `null` when no command exit is available. `interpreter` names the shell that
-was selected, or is empty when unknown. Existing consumers can keep `--result-format=json` for
-unchanged v1; v1 does not guarantee a row for every target.
+was selected, or is empty when unknown. Existing consumers can keep the v1 schema with
+`--result-format=json`; v1 does not guarantee a row for every target.
 
 ```bash
 sshai run --no-shell-state --result-format=json-v2 --parallel 2 web01 web02 -- uname -a
@@ -209,6 +212,12 @@ sshai verify a123 --host web01 --json
 sshai q a123 -- head -n 20
 sshai diff a123 a124
 ```
+
+For a new saved run, its JSON `ts` (v1 or v2) matches `verify --json`'s `receipt.ts`: RFC 3339
+in UTC to whole seconds. Older run JSON may contain fractional seconds that were dropped when
+the run was saved. For those receipts, truncate the original timestamp to whole seconds before
+comparing, rather than rejecting on that difference alone. Still match `id`, `host`, `bytes`,
+and `sha256` and assess the verification result.
 
 `q` appends the stored file path to a local tool's arguments, not stdin. Use a trusted reader:
 `q` bounds returned output, not tool permissions or runtime. `q` and `diff` accept `--budget`

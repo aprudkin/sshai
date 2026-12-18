@@ -427,6 +427,7 @@ func TestFinalizationPipeAdvisoryWiring(t *testing.T) {
 			command := "echo report | head -1"
 			var rc int
 			if subcommand == "run" {
+				seedLinuxFacts(t, os.Getenv("SSHAI_ROOT"), "host-a")
 				rc = runWith(&fakeTr{body: "report\n"}, []string{"host-a", "--", command}, &out, &errOut)
 			} else {
 				rc = localWithRunner(func([]string, []byte, time.Duration, int64) runner.Result {

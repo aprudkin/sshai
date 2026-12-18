@@ -26,3 +26,16 @@ jobs:
       - run: scripts/test_install.sh
       - run: go test ./...
       - run: go vet ./...
+
+  windows-powershell-51:
+    name: Windows PowerShell 5.1
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v6
+        with:
+          go-version: "1.26.x"
+          check-latest: true
+      - name: Test Windows PowerShell 5.1 setup and staged execution
+        shell: cmd
+        run: go test -count=1 -v ./internal/cli -run "^TestWindowsPowerShell51$"

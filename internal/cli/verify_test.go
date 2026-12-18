@@ -44,7 +44,7 @@ func saveVerifyTestRun(t *testing.T, change func(*artifact.Meta)) (*artifact.Sto
 	t.Cleanup(func() { _ = store.Close() })
 	meta := artifact.Meta{
 		Host: "web01", Ctx: "deploy", Command: verifyTestCommand, Interpreter: "/bin/ash",
-		Ts: time.Date(2026, 12, 4, 5, 6, 7, 0, time.UTC),
+		Ts: time.Date(2026, 12, 4, 7, 6, 7, 987654321, time.FixedZone("UTC+2", 2*60*60)),
 	}
 	if change != nil {
 		change(&meta)
@@ -75,7 +75,8 @@ func readVerifyTestReport(t *testing.T, wantCode int, args ...string) verifyTest
 }
 
 func TestVerifyReceipt(t *testing.T) {
-	_, meta := saveVerifyTestRun(t, nil)
+	store, meta := saveVerifyTestRun(t, nil)
+	run := makeResultEntryV2(store.Root, meta.Host, newSavedRunOutcome(meta))
 	for _, args := range [][]string{
 		{"--host", meta.Host, meta.ID, "--json"},
 		{"--json", meta.ID, "--host=" + meta.Host},
@@ -95,6 +96,9 @@ func TestVerifyReceipt(t *testing.T) {
 			"bytes": float64(len(verifyTestBody)), "sha256": meta.SHA256,
 			"interpreter": "/bin/ash", "exit": float64(0), "truncated": false,
 			"transport_error": "", "setup_error": "", "local_error": "",
+		}
+		if run.Ts != r.Receipt["ts"] {
+			t.Fatalf("run ts=%s differs from verify ts=%v", run.Ts, r.Receipt["ts"])
 		}
 		if !reflect.DeepEqual(r.Receipt, wantReceipt) {
 			t.Errorf("receipt = %#v, want %#v", r.Receipt, wantReceipt)
